@@ -1,0 +1,540 @@
+/// Zero-allocation `@derive(Copy)` Borsh 1.0 binary reader over `[u8]`.
+///
+/// Enforces every strict Borsh 1.0 / `borsh 1.9.0` invariant:
+/// - Little-endian fixed-width integers (`u8..u128`, `i8..i128`) and `NonZero*`
+/// - `bool` strictly `0` or `1`
+/// - `Option` tag strictly `0` (`None`) or `1` (`Some`)
+/// - `Result` tag strictly `0` (`Err`) or `1` (`Ok`)
+/// - IEEE-754 `f32`/`f64` rejecting all `NaN` bit patterns
+/// - SIMD UTF-8 validation (`std.bytes.is_valid_utf8`) for zero-copy `read_str_view`
+/// - Anti-DoS `BorshLimits` checks before any length-prefixed allocation
+/// - `finish()` ensuring zero unconsumed trailing bytes (matching `borsh::from_slice`)
+namespace borsh_codec
+
+/// Zero-allocation cursor for decoding Borsh 1.0 payloads from an immutable byte slice.
+@derive(Copy)
+pub struct BorshReader {
+    pub data: [u8]
+    pub pos: u64
+    pub limits: BorshLimits
+}
+
+/// Create a `BorshReader` over `data` using default anti-DoS `BorshLimits`.
+@inline(always)
+pub fn BorshReader.new(data: [u8]) -> BorshReader {
+    BorshReader { data, pos: 0u64, limits: BorshLimits.default() }
+}
+
+/// Create a `BorshReader` over `data` with custom `BorshLimits`.
+@inline(always)
+pub fn BorshReader.with_limits(data: [u8], limits: BorshLimits) -> BorshReader {
+    BorshReader { data, pos: 0u64, limits }
+}
+
+/// Current byte offset within the underlying slice.
+@inline(always)
+pub fn BorshReader.position(r: BorshReader) -> u64 {
+    r.pos
+}
+
+/// Number of unread bytes remaining.
+@inline(always)
+pub fn BorshReader.remaining(r: BorshReader) -> u64 {
+    if r.pos <= r.data.len() { r.data.len() - r.pos } else { 0u64 }
+}
+
+/// Whether all input bytes have been consumed.
+@inline(always)
+pub fn BorshReader.is_empty(r: BorshReader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Zero-copy slice of all remaining unread bytes.
+@inline(always)
+pub fn BorshReader.remaining_slice(r: BorshReader) -> [u8] {
+    if r.pos <= r.data.len() { r.data[r.pos..r.data.len()] } else { r.data[r.data.len()..r.data.len()] }
+}
+
+/// Peek at the next unread byte without advancing the cursor.
+@inline(always)
+pub fn BorshReader.peek_u8(r: BorshReader) -> Option<u8> {
+    if r.pos < r.data.len() { .Some(r.data[r.pos]) } else { .None }
+}
+
+/// Ensure zero trailing bytes remain (matching `borsh::from_slice`).
+@inline(always)
+pub fn BorshReader.finish(r: BorshReader) fails { BorshError } {
+    let rem: u64 = r.remaining()
+    if rem != 0u64 {
+        fail .TrailingBytes { remaining: rem }
+    }
+}
+
+@inline(always)
+priv fn BorshReader.ensure(r: BorshReader, need: u64) fails { BorshError } {
+    let rem: u64 = r.remaining()
+    if rem < need {
+        fail .UnexpectedEof { offset: r.pos, needed: need, remaining: rem }
+    }
+}
+
+/// Advance the cursor by `n` bytes without copying or allocating.
+@inline(always)
+pub fn BorshReader.skip_bytes(mut r: BorshReader, n: u64) fails { BorshError } {
+    r.ensure(n)?
+    r.pos += n
+}
+
+// ---------------------------------------------------------------------------
+// Primitive Integers, Booleans, and NonZero Integers (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Read a single `u8`.
+@inline(always)
+pub fn BorshReader.read_u8(mut r: BorshReader) -> u8 fails { BorshError } {
+    r.ensure(1u64)?
+    let v: u8 = r.data[r.pos]
+    r.pos += 1u64
+    v
+}
+
+/// Read a single `i8`.
+@inline(always)
+pub fn BorshReader.read_i8(mut r: BorshReader) -> i8 fails { BorshError } {
+    r.read_u8()?.to_i8()
+}
+
+/// Read a strict Borsh `bool` (`0` = `false`, `1` = `true`; `>= 2` fails `InvalidBool`).
+@inline(always)
+pub fn BorshReader.read_bool(mut r: BorshReader) -> bool fails { BorshError } {
+    let at: u64 = r.pos
+    let b: u8 = r.read_u8()?
+    if b == 0u8 {
+        false
+    } else if b == 1u8 {
+        true
+    } else {
+        fail .InvalidBool { offset: at, value: b }
+    }
+}
+
+/// Read a little-endian `u16`.
+@inline(always)
+pub fn BorshReader.read_u16(mut r: BorshReader) -> u16 fails { BorshError } {
+    r.ensure(2u64)?
+    let v: u16 = std.bytes.load_u16_le(r.data, r.pos)
+    r.pos += 2u64
+    v
+}
+
+/// Read a little-endian `i16`.
+@inline(always)
+pub fn BorshReader.read_i16(mut r: BorshReader) -> i16 fails { BorshError } {
+    r.ensure(2u64)?
+    let v: i16 = std.bytes.load_i16_le(r.data, r.pos)
+    r.pos += 2u64
+    v
+}
+
+/// Read a little-endian `u32`.
+@inline(always)
+pub fn BorshReader.read_u32(mut r: BorshReader) -> u32 fails { BorshError } {
+    r.ensure(4u64)?
+    let v: u32 = std.bytes.load_u32_le(r.data, r.pos)
+    r.pos += 4u64
+    v
+}
+
+/// Read a little-endian `i32`.
+@inline(always)
+pub fn BorshReader.read_i32(mut r: BorshReader) -> i32 fails { BorshError } {
+    r.ensure(4u64)?
+    let v: i32 = std.bytes.load_i32_le(r.data, r.pos)
+    r.pos += 4u64
+    v
+}
+
+/// Read a little-endian `u64`.
+@inline(always)
+pub fn BorshReader.read_u64(mut r: BorshReader) -> u64 fails { BorshError } {
+    r.ensure(8u64)?
+    let v: u64 = std.bytes.load_u64_le(r.data, r.pos)
+    r.pos += 8u64
+    v
+}
+
+/// Read a little-endian `i64`.
+@inline(always)
+pub fn BorshReader.read_i64(mut r: BorshReader) -> i64 fails { BorshError } {
+    r.ensure(8u64)?
+    let v: i64 = std.bytes.load_i64_le(r.data, r.pos)
+    r.pos += 8u64
+    v
+}
+
+/// Read a little-endian 128-bit unsigned integer (`U128`).
+@inline(always)
+pub fn BorshReader.read_u128(mut r: BorshReader) -> U128 fails { BorshError } {
+    r.ensure(16u64)?
+    let lo: u64 = std.bytes.load_u64_le(r.data, r.pos)
+    let hi: u64 = std.bytes.load_u64_le(r.data, r.pos + 8u64)
+    r.pos += 16u64
+    U128 { lo, hi }
+}
+
+/// Read a little-endian 128-bit two's-complement signed integer (`I128`).
+@inline(always)
+pub fn BorshReader.read_i128(mut r: BorshReader) -> I128 fails { BorshError } {
+    r.ensure(16u64)?
+    let lo: u64 = std.bytes.load_u64_le(r.data, r.pos)
+    let hi: u64 = std.bytes.load_u64_le(r.data, r.pos + 8u64)
+    r.pos += 16u64
+    I128 { lo, hi }
+}
+
+/// Read a non-zero `u8` (parity with `core::num::NonZeroU8` in `borsh 1.9.0`).
+@inline(always)
+pub fn BorshReader.read_nonzero_u8(mut r: BorshReader) -> u8 fails { BorshError } {
+    let at: u64 = r.pos
+    let v: u8 = r.read_u8()?
+    if v == 0u8 {
+        fail .InvalidZeroValue { offset: at }
+    }
+    v
+}
+
+/// Read a non-zero little-endian `u32` (parity with `core::num::NonZeroU32`).
+@inline(always)
+pub fn BorshReader.read_nonzero_u32(mut r: BorshReader) -> u32 fails { BorshError } {
+    let at: u64 = r.pos
+    let v: u32 = r.read_u32()?
+    if v == 0u32 {
+        fail .InvalidZeroValue { offset: at }
+    }
+    v
+}
+
+/// Read a non-zero little-endian `u64` (parity with `core::num::NonZeroU64`).
+@inline(always)
+pub fn BorshReader.read_nonzero_u64(mut r: BorshReader) -> u64 fails { BorshError } {
+    let at: u64 = r.pos
+    let v: u64 = r.read_u64()?
+    if v == 0u64 {
+        fail .InvalidZeroValue { offset: at }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// IEEE-754 Floats (Strictly Rejecting NaN per Borsh 1.0 Specification)
+// ---------------------------------------------------------------------------
+
+/// Read a little-endian `f32`, rejecting any `NaN` bit pattern.
+@inline(always)
+pub fn BorshReader.read_f32(mut r: BorshReader) -> f32 fails { BorshError } {
+    let at: u64 = r.pos
+    let bits: u32 = r.read_u32()?
+    let v: f32 = std.f32.from_bits(bits)
+    if v.is_nan() {
+        fail .NanNotAllowed { offset: at }
+    }
+    v
+}
+
+/// Read a little-endian `f64`, rejecting any `NaN` bit pattern.
+@inline(always)
+pub fn BorshReader.read_f64(mut r: BorshReader) -> f64 fails { BorshError } {
+    let at: u64 = r.pos
+    let bits: u64 = r.read_u64()?
+    let v: f64 = std.f64.from_bits(bits)
+    if v.is_nan() {
+        fail .NanNotAllowed { offset: at }
+    }
+    v
+}
+
+// ---------------------------------------------------------------------------
+// Discriminant Tags & Anti-DoS Length Prefixes (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Read a strict Borsh `Option` tag (`0` -> `false` / `None`, `1` -> `true` / `Some`).
+@inline(always)
+pub fn BorshReader.read_option_tag(mut r: BorshReader) -> bool fails { BorshError } {
+    let at: u64 = r.pos
+    let b: u8 = r.read_u8()?
+    if b == BORSH_OPTION_NONE {
+        false
+    } else if b == BORSH_OPTION_SOME {
+        true
+    } else {
+        fail .InvalidOptionTag { offset: at, value: b }
+    }
+}
+
+/// Read a strict Borsh `Result` tag (`0` -> `false` / `Err`, `1` -> `true` / `Ok`).
+///
+/// Matches `borsh 1.9.0` (`src/de/mod.rs`): `0u8` is `Err`, `1u8` is `Ok`.
+@inline(always)
+pub fn BorshReader.read_result_tag(mut r: BorshReader) -> bool fails { BorshError } {
+    let at: u64 = r.pos
+    let b: u8 = r.read_u8()?
+    if b == BORSH_RESULT_ERR {
+        false
+    } else if b == BORSH_RESULT_OK {
+        true
+    } else {
+        fail .InvalidResultTag { offset: at, value: b }
+    }
+}
+
+/// Read a 1-byte Borsh enum discriminant tag (`u8`).
+@inline(always)
+pub fn BorshReader.read_enum_tag(mut r: BorshReader) -> u8 fails { BorshError } {
+    r.read_u8()?
+}
+
+/// Read a 1-byte Borsh enum discriminant tag and validate `tag < max_variants`.
+@inline(always)
+pub fn BorshReader.read_enum_tag_checked(mut r: BorshReader, max_variants: u16) -> u8 fails { BorshError } {
+    let at: u64 = r.pos
+    let tag: u8 = r.read_u8()?
+    if tag.to_u16() >= max_variants {
+        fail .InvalidVariantTag { offset: at, tag, max_variants }
+    }
+    tag
+}
+
+/// Read a `u32` little-endian sequence length checked against `limits.max_seq_len`.
+@inline(always)
+pub fn BorshReader.read_len(mut r: BorshReader) -> u32 fails { BorshError } {
+    let at: u64 = r.pos
+    let len: u32 = r.read_u32()?
+    if len > r.limits.max_seq_len {
+        fail .LengthLimitExceeded {
+            offset: at,
+            declared: len.to_u64(),
+            limit: r.limits.max_seq_len.to_u64(),
+        }
+    }
+    len
+}
+
+@inline(always)
+priv fn BorshReader.read_bytes_len_checked(mut r: BorshReader) -> u64 fails { BorshError } {
+    let at: u64 = r.pos
+    let len: u32 = r.read_u32()?
+    if len > r.limits.max_bytes_len {
+        fail .LengthLimitExceeded {
+            offset: at,
+            declared: len.to_u64(),
+            limit: r.limits.max_bytes_len.to_u64(),
+        }
+    }
+    let n: u64 = len.to_u64()
+    r.ensure(n)?
+    n
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Copy & Owned Byte / String Readers
+// ---------------------------------------------------------------------------
+
+/// Read a fixed-size `[u8]` slice of length `n` with zero copies and zero allocations.
+@inline(always)
+pub fn BorshReader.read_fixed_bytes(mut r: BorshReader, n: u64) -> [u8] fails { BorshError } {
+    r.ensure(n)?
+    let start: u64 = r.pos
+    r.pos = start + n
+    r.data[start..start + n]
+}
+
+/// Read a fixed 16-byte array (`[u8; 16]`, e.g. UUID / IPv6) with zero heap allocations.
+@inline
+pub fn BorshReader.read_fixed_array_16(mut r: BorshReader) -> [u8; 16] fails { BorshError } {
+    let src: [u8] = r.read_fixed_bytes(16u64)?
+    let out: [u8; 16] = [0u8; 16]
+    let _ = std.slice.copy_bytes(mut out, src)
+    out
+}
+
+/// Read a fixed 32-byte array (`[u8; 32]`, e.g. SHA-256 hash / Ed25519 pubkey) with zero heap allocations.
+@inline
+pub fn BorshReader.read_fixed_array_32(mut r: BorshReader) -> [u8; 32] fails { BorshError } {
+    let src: [u8] = r.read_fixed_bytes(32u64)?
+    let out: [u8; 32] = [0u8; 32]
+    let _ = std.slice.copy_bytes(mut out, src)
+    out
+}
+
+/// Read a `u32 LE` length-prefixed byte slice (`Vec<u8>` wire format) zero-copy.
+@inline(always)
+pub fn BorshReader.read_bytes_view(mut r: BorshReader) -> [u8] fails { BorshError } {
+    let n: u64 = r.read_bytes_len_checked()?
+    let start: u64 = r.pos
+    r.pos = start + n
+    r.data[start..start + n]
+}
+
+/// Read a `u32 LE` length-prefixed UTF-8 string validated in-place via SIMD
+/// (`std.bytes.is_valid_utf8`) with zero copies and zero heap allocations.
+@inline(always)
+pub fn BorshReader.read_str_view(mut r: BorshReader) -> [u8] fails { BorshError } {
+    let n: u64 = r.read_bytes_len_checked()?
+    let start: u64 = r.pos
+    let slice: [u8] = r.data[start..start + n]
+    if !std.bytes.is_valid_utf8(slice) {
+        fail .InvalidUtf8 { offset: start, len: n }
+    }
+    r.pos = start + n
+    slice
+}
+
+/// Read a `u32 LE` length-prefixed owned UTF-8 `str`.
+@inline
+pub fn BorshReader.read_string(mut r: BorshReader) -> str fails { BorshError } {
+    let n: u64 = r.read_bytes_len_checked()?
+    let start: u64 = r.pos
+    let slice: [u8] = r.data[start..start + n]
+    let s: str = try {
+        std.bytes.to_str(slice)?
+    } catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: start, len: n }
+    }
+    r.pos = start + n
+    s
+}
+
+/// Read a `u32 LE` length-prefixed owned `Vec<u8>`.
+@inline
+pub fn BorshReader.read_bytes_vec(mut r: BorshReader) -> Vec<u8> fails { BorshError } {
+    let slice: [u8] = r.read_bytes_view()?
+    slice.to_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Bulk Primitive Vector Readers (Anti-DoS Bounds Checked Before Allocation)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+priv fn BorshReader.prepare_prim_vec(mut r: BorshReader, elem_size: u64) -> u64 fails { BorshError } {
+    let count: u64 = r.read_len()?.to_u64()
+    let rem: u64 = r.remaining()
+    if count > rem / elem_size {
+        let needed: u64 = count * elem_size
+        fail .UnexpectedEof { offset: r.pos, needed, remaining: rem }
+    }
+    count
+}
+
+/// Read a `Vec<u16>` (`u32 LE` count + little-endian `u16` elements).
+pub fn BorshReader.read_u16_vec(mut r: BorshReader) -> Vec<u16> fails { BorshError } {
+    let count: u64 = r.prepare_prim_vec(2u64)?
+    let out: Vec<u16> = Vec.with_capacity<u16>(count)
+    let p: u64 = r.pos
+    let i: u64 = 0u64
+    while i < count {
+        out.push(std.bytes.load_u16_le(r.data, p))
+        p += 2u64
+        i += 1u64
+    }
+    r.pos = p
+    out
+}
+
+/// Read a `Vec<u32>` (`u32 LE` count + little-endian `u32` elements).
+pub fn BorshReader.read_u32_vec(mut r: BorshReader) -> Vec<u32> fails { BorshError } {
+    let count: u64 = r.prepare_prim_vec(4u64)?
+    let out: Vec<u32> = Vec.with_capacity<u32>(count)
+    let p: u64 = r.pos
+    let i: u64 = 0u64
+    while i < count {
+        out.push(std.bytes.load_u32_le(r.data, p))
+        p += 4u64
+        i += 1u64
+    }
+    r.pos = p
+    out
+}
+
+/// Read a `Vec<i32>` (`u32 LE` count + little-endian `i32` elements).
+pub fn BorshReader.read_i32_vec(mut r: BorshReader) -> Vec<i32> fails { BorshError } {
+    let count: u64 = r.prepare_prim_vec(4u64)?
+    let out: Vec<i32> = Vec.with_capacity<i32>(count)
+    let p: u64 = r.pos
+    let i: u64 = 0u64
+    while i < count {
+        out.push(std.bytes.load_i32_le(r.data, p))
+        p += 4u64
+        i += 1u64
+    }
+    r.pos = p
+    out
+}
+
+/// Read a `Vec<u64>` (`u32 LE` count + little-endian `u64` elements).
+pub fn BorshReader.read_u64_vec(mut r: BorshReader) -> Vec<u64> fails { BorshError } {
+    let count: u64 = r.prepare_prim_vec(8u64)?
+    let out: Vec<u64> = Vec.with_capacity<u64>(count)
+    let p: u64 = r.pos
+    let i: u64 = 0u64
+    while i < count {
+        out.push(std.bytes.load_u64_le(r.data, p))
+        p += 8u64
+        i += 1u64
+    }
+    r.pos = p
+    out
+}
+
+/// Read a `Vec<i64>` (`u32 LE` count + little-endian `i64` elements).
+pub fn BorshReader.read_i64_vec(mut r: BorshReader) -> Vec<i64> fails { BorshError } {
+    let count: u64 = r.prepare_prim_vec(8u64)?
+    let out: Vec<i64> = Vec.with_capacity<i64>(count)
+    let p: u64 = r.pos
+    let i: u64 = 0u64
+    while i < count {
+        out.push(std.bytes.load_i64_le(r.data, p))
+        p += 8u64
+        i += 1u64
+    }
+    r.pos = p
+    out
+}
+
+/// Read a `Vec<f32>` (`u32 LE` count + little-endian `f32` elements), rejecting any `NaN`.
+pub fn BorshReader.read_f32_vec(mut r: BorshReader) -> Vec<f32> fails { BorshError } {
+    let count: u64 = r.prepare_prim_vec(4u64)?
+    let out: Vec<f32> = Vec.with_capacity<f32>(count)
+    let p: u64 = r.pos
+    let i: u64 = 0u64
+    while i < count {
+        let v: f32 = std.f32.from_bits(std.bytes.load_u32_le(r.data, p))
+        if v.is_nan() {
+            fail .NanNotAllowed { offset: p }
+        }
+        out.push(v)
+        p += 4u64
+        i += 1u64
+    }
+    r.pos = p
+    out
+}
+
+/// Read a `Vec<f64>` (`u32 LE` count + little-endian `f64` elements), rejecting any `NaN`.
+pub fn BorshReader.read_f64_vec(mut r: BorshReader) -> Vec<f64> fails { BorshError } {
+    let count: u64 = r.prepare_prim_vec(8u64)?
+    let out: Vec<f64> = Vec.with_capacity<f64>(count)
+    let p: u64 = r.pos
+    let i: u64 = 0u64
+    while i < count {
+        let v: f64 = std.f64.from_bits(std.bytes.load_u64_le(r.data, p))
+        if v.is_nan() {
+            fail .NanNotAllowed { offset: p }
+        }
+        out.push(v)
+        p += 8u64
+        i += 1u64
+    }
+    r.pos = p
+    out
+}

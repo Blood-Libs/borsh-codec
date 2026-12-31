@@ -1,0 +1,1155 @@
+/// Dynamic Borsh 1.0 schema description (`BorshType`), dynamic value AST (`BorshValue`),
+/// zero-allocation schema-driven validation & structural skipping (`skip_by_schema`,
+/// `validate_dynamic`, `validate_dynamic_strict`), and dynamic encode/decode with
+/// canonical ascending key ordering for `Map` and `Set` (`BTreeMap`/`BTreeSet` parity).
+namespace borsh_codec
+
+// ---------------------------------------------------------------------------
+// 1. Dynamic Schema Model (`BorshType`)
+// ---------------------------------------------------------------------------
+
+/// Named field inside a `BorshType.Struct`.
+pub struct BorshField {
+    pub name: str
+    pub ty: BorshType
+}
+
+/// Named variant inside a `BorshType.Enum` (wire discriminant is its 0-based index `u8`).
+pub struct BorshVariant {
+    pub name: str
+    pub payload: BorshType
+}
+
+/// Runtime description of any Borsh 1.0 wire type.
+pub enum BorshType {
+    Unit
+    Bool
+    U8
+    I8
+    U16
+    I16
+    U32
+    I32
+    U64
+    I64
+    U128
+    I128
+    F32
+    F64
+    String
+    Bytes
+    FixedArray { pub elem: Box<BorshType>, pub len: u64 }
+    Vec { pub elem: Box<BorshType> }
+    Option { pub elem: Box<BorshType> }
+    Result { pub ok: Box<BorshType>, pub err: Box<BorshType> }
+    Tuple { pub elems: Vec<BorshType> }
+    Struct { pub fields: Vec<BorshField> }
+    Enum { pub variants: Vec<BorshVariant> }
+    Map { pub key: Box<BorshType>, pub value: Box<BorshType> }
+    Set { pub elem: Box<BorshType> }
+}
+
+/// Convenience constructor for `BorshType.FixedArray`.
+pub fn BorshType.fixed_array(move elem: BorshType, len: u64) -> BorshType {
+    .FixedArray { elem: Box.new(move elem), len }
+}
+
+/// Convenience constructor for `BorshType.Vec`.
+pub fn BorshType.vec(move elem: BorshType) -> BorshType {
+    .Vec { elem: Box.new(move elem) }
+}
+
+/// Convenience constructor for `BorshType.Option`.
+pub fn BorshType.option(move elem: BorshType) -> BorshType {
+    .Option { elem: Box.new(move elem) }
+}
+
+/// Convenience constructor for `BorshType.Result`.
+pub fn BorshType.result(move ok: BorshType, move err: BorshType) -> BorshType {
+    .Result { ok: Box.new(move ok), err: Box.new(move err) }
+}
+
+/// Convenience constructor for `BorshType.Map`.
+pub fn BorshType.map(move key: BorshType, move value: BorshType) -> BorshType {
+    .Map { key: Box.new(move key), value: Box.new(move value) }
+}
+
+/// Convenience constructor for `BorshType.Set`.
+pub fn BorshType.set(move elem: BorshType) -> BorshType {
+    .Set { elem: Box.new(move elem) }
+}
+
+/// Compute the constant wire byte length of `ty` if it has a fixed size (`None` for dynamic types).
+pub fn BorshType.fixed_wire_size(ty: BorshType) -> Option<u64> {
+    match ty {
+        .Unit => .Some(0u64),
+        .Bool => .Some(1u64),
+        .U8 => .Some(1u64),
+        .I8 => .Some(1u64),
+        .U16 => .Some(2u64),
+        .I16 => .Some(2u64),
+        .U32 => .Some(4u64),
+        .I32 => .Some(4u64),
+        .F32 => .Some(4u64),
+        .U64 => .Some(8u64),
+        .I64 => .Some(8u64),
+        .F64 => .Some(8u64),
+        .U128 => .Some(16u64),
+        .I128 => .Some(16u64),
+        .String => .None,
+        .Bytes => .None,
+        .Vec { .. } => .None,
+        .Option { .. } => .None,
+        .Result { .. } => .None,
+        .Map { .. } => .None,
+        .Set { .. } => .None,
+        .Enum { .. } => .None,
+        .FixedArray { elem, len } => {
+            if len == 0u64 {
+                return .Some(0u64)
+            }
+            let .Some(es) = BorshType.fixed_wire_size(elem.view()) else { return .None }
+            if es > 0u64 && len > std.u64.MAX / es {
+                return .None
+            }
+            .Some(es * len)
+        }
+        .Tuple { elems } => {
+            let total: u64 = 0u64
+            let i: u64 = 0u64
+            while i < elems.len() {
+                let .Some(es) = BorshType.fixed_wire_size(elems[i]) else { return .None }
+                if es > std.u64.MAX - total { return .None }
+                total += es
+                i += 1u64
+            }
+            .Some(total)
+        }
+        .Struct { fields } => {
+            let total: u64 = 0u64
+            let i: u64 = 0u64
+            while i < fields.len() {
+                let .Some(fs) = BorshType.fixed_wire_size(fields[i].ty) else { return .None }
+                if fs > std.u64.MAX - total { return .None }
+                total += fs
+                i += 1u64
+            }
+            .Some(total)
+        }
+    }
+}
+
+/// Whether `ty` always encodes to zero bytes (collections of ZSTs are rejected per `borsh 1.9.0`).
+priv fn encodes_to_zero_bytes(ty: BorshType) -> bool {
+    match BorshType.fixed_wire_size(ty) {
+        .Some(sz) => sz == 0u64,
+        .None => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Dynamic Value Model (`BorshValue`)
+// ---------------------------------------------------------------------------
+
+/// Named field value inside `BorshValue.Struct`.
+pub struct BorshNamedField {
+    pub name: str
+    pub value: BorshValue
+}
+
+/// Key-value pair inside `BorshValue.Map`.
+pub struct BorshEntry {
+    pub key: BorshValue
+    pub value: BorshValue
+}
+
+/// Dynamic runtime representation of any Borsh 1.0 value.
+pub enum BorshValue {
+    Unit
+    Bool { pub value: bool }
+    U8 { pub value: u8 }
+    I8 { pub value: i8 }
+    U16 { pub value: u16 }
+    I16 { pub value: i16 }
+    U32 { pub value: u32 }
+    I32 { pub value: i32 }
+    U64 { pub value: u64 }
+    I64 { pub value: i64 }
+    U128 { pub value: U128 }
+    I128 { pub value: I128 }
+    F32 { pub value: f32 }
+    F64 { pub value: f64 }
+    String { pub value: str }
+    Bytes { pub value: Vec<u8> }
+    Array { pub items: Vec<BorshValue> }
+    Option { pub value: Option<Box<BorshValue>> }
+    Result { pub is_ok: bool, pub value: Box<BorshValue> }
+    Struct { pub fields: Vec<BorshNamedField> }
+    Enum { pub tag: u8, pub variant: str, pub value: Box<BorshValue> }
+    Map { pub entries: Vec<BorshEntry> }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Value Ordering & Bit-Exact Equality (Preserving `-0.0` vs `+0.0`)
+// ---------------------------------------------------------------------------
+
+priv fn cmp_u64(a: u64, b: u64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_bytes_lex(a: [u8], b: [u8]) -> Ordering {
+    let na: u64 = a.len()
+    let nb: u64 = b.len()
+    let lim: u64 = if na < nb { na } else { nb }
+    let i: u64 = 0u64
+    while i < lim {
+        if a[i] != b[i] {
+            return if a[i] < b[i] { .Less } else { .Greater }
+        }
+        i += 1u64
+    }
+    cmp_u64(na, nb)
+}
+
+priv fn borsh_value_rank(v: BorshValue) -> u8 {
+    match v {
+        .Unit => 0u8,
+        .Bool { .. } => 1u8,
+        .U8 { .. } => 2u8,
+        .I8 { .. } => 3u8,
+        .U16 { .. } => 4u8,
+        .I16 { .. } => 5u8,
+        .U32 { .. } => 6u8,
+        .I32 { .. } => 7u8,
+        .U64 { .. } => 8u8,
+        .I64 { .. } => 9u8,
+        .U128 { .. } => 10u8,
+        .I128 { .. } => 11u8,
+        .F32 { .. } => 12u8,
+        .F64 { .. } => 13u8,
+        .String { .. } => 14u8,
+        .Bytes { .. } => 15u8,
+        .Array { .. } => 16u8,
+        .Option { .. } => 17u8,
+        .Result { .. } => 18u8,
+        .Struct { .. } => 19u8,
+        .Enum { .. } => 20u8,
+        .Map { .. } => 21u8,
+    }
+}
+
+/// Total canonical comparison between two `BorshValue` instances (matching Rust `Ord`
+/// for `BTreeMap`/`BTreeSet` keys and comparing floats by IEEE total-order bit sense).
+pub fn compare_borsh_value(a: BorshValue, b: BorshValue) -> Ordering {
+    let ra: u8 = borsh_value_rank(a)
+    let rb: u8 = borsh_value_rank(b)
+    if ra != rb {
+        return if ra < rb { .Less } else { .Greater }
+    }
+    match a {
+        .Unit => .Equal,
+        .Bool { value: va } => {
+            let .Bool { value: vb } = b else { return .Equal }
+            if va == vb { .Equal } else if !va { .Less } else { .Greater }
+        }
+        .U8 { value: va } => {
+            let .U8 { value: vb } = b else { return .Equal }
+            cmp_u64(va.to_u64(), vb.to_u64())
+        }
+        .I8 { value: va } => {
+            let .I8 { value: vb } = b else { return .Equal }
+            cmp_i64(va.to_i64(), vb.to_i64())
+        }
+        .U16 { value: va } => {
+            let .U16 { value: vb } = b else { return .Equal }
+            cmp_u64(va.to_u64(), vb.to_u64())
+        }
+        .I16 { value: va } => {
+            let .I16 { value: vb } = b else { return .Equal }
+            cmp_i64(va.to_i64(), vb.to_i64())
+        }
+        .U32 { value: va } => {
+            let .U32 { value: vb } = b else { return .Equal }
+            cmp_u64(va.to_u64(), vb.to_u64())
+        }
+        .I32 { value: va } => {
+            let .I32 { value: vb } = b else { return .Equal }
+            cmp_i64(va.to_i64(), vb.to_i64())
+        }
+        .U64 { value: va } => {
+            let .U64 { value: vb } = b else { return .Equal }
+            cmp_u64(va, vb)
+        }
+        .I64 { value: va } => {
+            let .I64 { value: vb } = b else { return .Equal }
+            cmp_i64(va, vb)
+        }
+        .U128 { value: va } => {
+            let .U128 { value: vb } = b else { return .Equal }
+            std.Ord.cmp(va, vb)
+        }
+        .I128 { value: va } => {
+            let .I128 { value: vb } = b else { return .Equal }
+            std.Ord.cmp(va, vb)
+        }
+        .F32 { value: va } => {
+            let .F32 { value: vb } = b else { return .Equal }
+            if va < vb { .Less } else if va > vb { .Greater } else { cmp_u64(va.to_bits().to_u64(), vb.to_bits().to_u64()) }
+        }
+        .F64 { value: va } => {
+            let .F64 { value: vb } = b else { return .Equal }
+            if va < vb { .Less } else if va > vb { .Greater } else { cmp_u64(va.to_bits(), vb.to_bits()) }
+        }
+        .String { value: va } => {
+            let .String { value: vb } = b else { return .Equal }
+            let sa: [u8] = va
+            let sb: [u8] = vb
+            cmp_bytes_lex(sa, sb)
+        }
+        .Bytes { value: va } => {
+            let .Bytes { value: vb } = b else { return .Equal }
+            cmp_bytes_lex(va.view_of(), vb.view_of())
+        }
+        .Array { items: va } => {
+            let .Array { items: vb } = b else { return .Equal }
+            let na: u64 = va.len()
+            let nb: u64 = vb.len()
+            let lim: u64 = if na < nb { na } else { nb }
+            let i: u64 = 0u64
+            while i < lim {
+                let c: Ordering = compare_borsh_value(va[i], vb[i])
+                if c != .Equal { return c }
+                i += 1u64
+            }
+            cmp_u64(na, nb)
+        }
+        .Option { value: va } => {
+            let .Option { value: vb } = b else { return .Equal }
+            match va {
+                .None => if vb.is_none() { .Equal } else { .Less },
+                .Some(xa) => match vb {
+                    .None => .Greater,
+                    .Some(xb) => compare_borsh_value(xa.view(), xb.view()),
+                },
+            }
+        }
+        .Result { is_ok: oka, value: va } => {
+            let .Result { is_ok: okb, value: vb } = b else { return .Equal }
+            if oka != okb {
+                if !oka { .Less } else { .Greater }
+            } else {
+                compare_borsh_value(va.view(), vb.view())
+            }
+        }
+        .Struct { fields: fa } => {
+            let .Struct { fields: fb } = b else { return .Equal }
+            let na: u64 = fa.len()
+            let nb: u64 = fb.len()
+            let lim: u64 = if na < nb { na } else { nb }
+            let i: u64 = 0u64
+            while i < lim {
+                let c: Ordering = compare_borsh_value(fa[i].value, fb[i].value)
+                if c != .Equal { return c }
+                i += 1u64
+            }
+            cmp_u64(na, nb)
+        }
+        .Enum { tag: ta, value: va, .. } => {
+            let .Enum { tag: tb, value: vb, .. } = b else { return .Equal }
+            if ta != tb {
+                if ta < tb { .Less } else { .Greater }
+            } else {
+                compare_borsh_value(va.view(), vb.view())
+            }
+        }
+        .Map { entries: ea } => {
+            let .Map { entries: eb } = b else { return .Equal }
+            let na: u64 = ea.len()
+            let nb: u64 = eb.len()
+            let lim: u64 = if na < nb { na } else { nb }
+            let i: u64 = 0u64
+            while i < lim {
+                let ck: Ordering = compare_borsh_value(ea[i].key, eb[i].key)
+                if ck != .Equal { return ck }
+                let cv: Ordering = compare_borsh_value(ea[i].value, eb[i].value)
+                if cv != .Equal { return cv }
+                i += 1u64
+            }
+            cmp_u64(na, nb)
+        }
+    }
+}
+
+/// Bit-exact structural equality between two `BorshValue` instances (distinguishing `-0.0` and `+0.0`).
+pub fn borsh_value_eq(a: BorshValue, b: BorshValue) -> bool {
+    compare_borsh_value(a, b) == .Equal
+}
+
+impl std.Eq for BorshValue {
+    @inline
+    fn eq(a: Self, b: Self) -> bool {
+        borsh_value_eq(a, b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Zero-Allocation Wire Key Comparison (for `validate_dynamic_strict`)
+// ---------------------------------------------------------------------------
+
+/// Compare two already-validated Borsh wire slices of type `ty` without any heap allocation.
+priv fn compare_wire_values(ty: BorshType, a_wire: [u8], b_wire: [u8], depth: u32, max_depth: u32) -> Ordering fails { BorshError } {
+    let ra: BorshReader = BorshReader.with_limits(a_wire, BorshLimits.unlimited())
+    let rb: BorshReader = BorshReader.with_limits(b_wire, BorshLimits.unlimited())
+    compare_wire_readers(ty, mut ra, mut rb, depth, max_depth)?
+}
+
+priv fn compare_wire_readers(ty: BorshType, mut ra: BorshReader, mut rb: BorshReader, depth: u32, max_depth: u32) -> Ordering fails { BorshError } {
+    if depth > max_depth {
+        fail .DepthLimitExceeded { offset: ra.pos, limit: max_depth }
+    }
+    match ty {
+        .Unit => .Equal,
+        .Bool => {
+            let a: bool = ra.read_bool()?
+            let b: bool = rb.read_bool()?
+            if a == b { .Equal } else if !a { .Less } else { .Greater }
+        }
+        .U8 => cmp_u64(ra.read_u8()?.to_u64(), rb.read_u8()?.to_u64()),
+        .I8 => cmp_i64(ra.read_i8()?.to_i64(), rb.read_i8()?.to_i64()),
+        .U16 => cmp_u64(ra.read_u16()?.to_u64(), rb.read_u16()?.to_u64()),
+        .I16 => cmp_i64(ra.read_i16()?.to_i64(), rb.read_i16()?.to_i64()),
+        .U32 => cmp_u64(ra.read_u32()?.to_u64(), rb.read_u32()?.to_u64()),
+        .I32 => cmp_i64(ra.read_i32()?.to_i64(), rb.read_i32()?.to_i64()),
+        .U64 => cmp_u64(ra.read_u64()?, rb.read_u64()?),
+        .I64 => cmp_i64(ra.read_i64()?, rb.read_i64()?),
+        .U128 => std.Ord.cmp(ra.read_u128()?, rb.read_u128()?),
+        .I128 => std.Ord.cmp(ra.read_i128()?, rb.read_i128()?),
+        .F32 => {
+            let a: f32 = ra.read_f32()?
+            let b: f32 = rb.read_f32()?
+            if a < b { .Less } else if a > b { .Greater } else { cmp_u64(a.to_bits().to_u64(), b.to_bits().to_u64()) }
+        }
+        .F64 => {
+            let a: f64 = ra.read_f64()?
+            let b: f64 = rb.read_f64()?
+            if a < b { .Less } else if a > b { .Greater } else { cmp_u64(a.to_bits(), b.to_bits()) }
+        }
+        .String => cmp_bytes_lex(ra.read_str_view()?, rb.read_str_view()?),
+        .Bytes => cmp_bytes_lex(ra.read_bytes_view()?, rb.read_bytes_view()?),
+        .FixedArray { elem, len } => {
+            let i: u64 = 0u64
+            while i < len {
+                let c: Ordering = compare_wire_readers(elem.view(), mut ra, mut rb, depth + 1u32, max_depth)?
+                if c != .Equal { return c }
+                i += 1u64
+            }
+            .Equal
+        }
+        .Vec { elem } => {
+            let na: u64 = ra.read_u32()?.to_u64()
+            let nb: u64 = rb.read_u32()?.to_u64()
+            let lim: u64 = if na < nb { na } else { nb }
+            let i: u64 = 0u64
+            while i < lim {
+                let c: Ordering = compare_wire_readers(elem.view(), mut ra, mut rb, depth + 1u32, max_depth)?
+                if c != .Equal { return c }
+                i += 1u64
+            }
+            cmp_u64(na, nb)
+        }
+        .Set { elem } => {
+            let na: u64 = ra.read_u32()?.to_u64()
+            let nb: u64 = rb.read_u32()?.to_u64()
+            let lim: u64 = if na < nb { na } else { nb }
+            let i: u64 = 0u64
+            while i < lim {
+                let c: Ordering = compare_wire_readers(elem.view(), mut ra, mut rb, depth + 1u32, max_depth)?
+                if c != .Equal { return c }
+                i += 1u64
+            }
+            cmp_u64(na, nb)
+        }
+        .Option { elem } => {
+            let ha: bool = ra.read_option_tag()?
+            let hb: bool = rb.read_option_tag()?
+            if ha != hb {
+                if !ha { .Less } else { .Greater }
+            } else if ha {
+                compare_wire_readers(elem.view(), mut ra, mut rb, depth + 1u32, max_depth)?
+            } else {
+                .Equal
+            }
+        }
+        .Result { ok, err } => {
+            let oka: bool = ra.read_result_tag()?
+            let okb: bool = rb.read_result_tag()?
+            if oka != okb {
+                if !oka { .Less } else { .Greater }
+            } else if oka {
+                compare_wire_readers(ok.view(), mut ra, mut rb, depth + 1u32, max_depth)?
+            } else {
+                compare_wire_readers(err.view(), mut ra, mut rb, depth + 1u32, max_depth)?
+            }
+        }
+        .Tuple { elems } => {
+            let i: u64 = 0u64
+            while i < elems.len() {
+                let c: Ordering = compare_wire_readers(elems[i], mut ra, mut rb, depth + 1u32, max_depth)?
+                if c != .Equal { return c }
+                i += 1u64
+            }
+            .Equal
+        }
+        .Struct { fields } => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                let c: Ordering = compare_wire_readers(fields[i].ty, mut ra, mut rb, depth + 1u32, max_depth)?
+                if c != .Equal { return c }
+                i += 1u64
+            }
+            .Equal
+        }
+        .Enum { variants } => {
+            if variants.is_empty() || variants.len() > 256u64 {
+                fail .InvalidSchema
+            }
+            let max_v: u16 = variants.len().to_u16()
+            let ta: u8 = ra.read_enum_tag_checked(max_v)?
+            let tb: u8 = rb.read_enum_tag_checked(max_v)?
+            if ta != tb {
+                if ta < tb { .Less } else { .Greater }
+            } else {
+                compare_wire_readers(variants[ta.to_u64()].payload, mut ra, mut rb, depth + 1u32, max_depth)?
+            }
+        }
+        .Map { key, value } => {
+            let na: u64 = ra.read_u32()?.to_u64()
+            let nb: u64 = rb.read_u32()?.to_u64()
+            let lim: u64 = if na < nb { na } else { nb }
+            let i: u64 = 0u64
+            while i < lim {
+                let ck: Ordering = compare_wire_readers(key.view(), mut ra, mut rb, depth + 1u32, max_depth)?
+                if ck != .Equal { return ck }
+                let cv: Ordering = compare_wire_readers(value.view(), mut ra, mut rb, depth + 1u32, max_depth)?
+                if cv != .Equal { return cv }
+                i += 1u64
+            }
+            cmp_u64(na, nb)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 5. Zero-Allocation Structural Skip & Validation (`skip_by_schema`, `validate_dynamic`)
+// ---------------------------------------------------------------------------
+
+priv fn skip_by_schema_inner(mut r: BorshReader, schema: BorshType, depth: u32, strict_order: bool) fails { BorshError } {
+    if depth > r.limits.max_depth {
+        fail .DepthLimitExceeded { offset: r.pos, limit: r.limits.max_depth }
+    }
+    match schema {
+        .Unit => {}
+        .Bool => { let _ = r.read_bool()? }
+        .U8 => { r.skip_bytes(1u64)? }
+        .I8 => { r.skip_bytes(1u64)? }
+        .U16 => { r.skip_bytes(2u64)? }
+        .I16 => { r.skip_bytes(2u64)? }
+        .U32 => { r.skip_bytes(4u64)? }
+        .I32 => { r.skip_bytes(4u64)? }
+        .U64 => { r.skip_bytes(8u64)? }
+        .I64 => { r.skip_bytes(8u64)? }
+        .U128 => { r.skip_bytes(16u64)? }
+        .I128 => { r.skip_bytes(16u64)? }
+        .F32 => { let _ = r.read_f32()? }
+        .F64 => { let _ = r.read_f64()? }
+        .String => { let _ = r.read_str_view()? }
+        .Bytes => { let _ = r.read_bytes_view()? }
+        .FixedArray { elem, len } => {
+            let i: u64 = 0u64
+            while i < len {
+                skip_by_schema_inner(mut r, elem.view(), depth + 1u32, strict_order)?
+                i += 1u64
+            }
+        }
+        .Vec { elem } => {
+            if encodes_to_zero_bytes(elem.view()) {
+                fail .InvalidSchema
+            }
+            let count: u64 = r.read_len()?.to_u64()
+            let i: u64 = 0u64
+            while i < count {
+                skip_by_schema_inner(mut r, elem.view(), depth + 1u32, strict_order)?
+                i += 1u64
+            }
+        }
+        .Option { elem } => {
+            if r.read_option_tag()? {
+                skip_by_schema_inner(mut r, elem.view(), depth + 1u32, strict_order)?
+            }
+        }
+        .Result { ok, err } => {
+            if r.read_result_tag()? {
+                skip_by_schema_inner(mut r, ok.view(), depth + 1u32, strict_order)?
+            } else {
+                skip_by_schema_inner(mut r, err.view(), depth + 1u32, strict_order)?
+            }
+        }
+        .Tuple { elems } => {
+            let i: u64 = 0u64
+            while i < elems.len() {
+                skip_by_schema_inner(mut r, elems[i], depth + 1u32, strict_order)?
+                i += 1u64
+            }
+        }
+        .Struct { fields } => {
+            let i: u64 = 0u64
+            while i < fields.len() {
+                skip_by_schema_inner(mut r, fields[i].ty, depth + 1u32, strict_order)?
+                i += 1u64
+            }
+        }
+        .Enum { variants } => {
+            if variants.is_empty() || variants.len() > 256u64 {
+                fail .InvalidSchema
+            }
+            let tag: u8 = r.read_enum_tag_checked(variants.len().to_u16())?
+            skip_by_schema_inner(mut r, variants[tag.to_u64()].payload, depth + 1u32, strict_order)?
+        }
+        .Map { key, value } => {
+            if encodes_to_zero_bytes(key.view()) {
+                fail .InvalidSchema
+            }
+            let count: u64 = r.read_len()?.to_u64()
+            let prev_start: u64 = 0u64
+            let prev_end: u64 = 0u64
+            let i: u64 = 0u64
+            while i < count {
+                let ks: u64 = r.pos
+                skip_by_schema_inner(mut r, key.view(), depth + 1u32, strict_order)?
+                let ke: u64 = r.pos
+                if strict_order && i > 0u64 {
+                    let c: Ordering = compare_wire_values(key.view(), r.data[prev_start..prev_end], r.data[ks..ke], depth + 1u32, r.limits.max_depth)?
+                    if c != .Less {
+                        fail .UnsortedMapKeys { offset: ks }
+                    }
+                }
+                prev_start = ks
+                prev_end = ke
+                skip_by_schema_inner(mut r, value.view(), depth + 1u32, strict_order)?
+                i += 1u64
+            }
+        }
+        .Set { elem } => {
+            if encodes_to_zero_bytes(elem.view()) {
+                fail .InvalidSchema
+            }
+            let count: u64 = r.read_len()?.to_u64()
+            let prev_start: u64 = 0u64
+            let prev_end: u64 = 0u64
+            let i: u64 = 0u64
+            while i < count {
+                let ks: u64 = r.pos
+                skip_by_schema_inner(mut r, elem.view(), depth + 1u32, strict_order)?
+                let ke: u64 = r.pos
+                if strict_order && i > 0u64 {
+                    let c: Ordering = compare_wire_values(elem.view(), r.data[prev_start..prev_end], r.data[ks..ke], depth + 1u32, r.limits.max_depth)?
+                    if c != .Less {
+                        fail .UnsortedMapKeys { offset: ks }
+                    }
+                }
+                prev_start = ks
+                prev_end = ke
+                i += 1u64
+            }
+        }
+    }
+}
+
+/// Structurally validate and skip one value matching `schema` without heap allocations.
+pub fn BorshReader.skip_by_schema(mut r: BorshReader, schema: BorshType) fails { BorshError } {
+    skip_by_schema_inner(mut r, schema, 0u32, false)?
+}
+
+/// Structurally validate and skip one value matching `schema` with strict ascending
+/// key order on `Map` and `Set` (`de_strict_order` parity), with zero heap allocations.
+pub fn BorshReader.skip_by_schema_strict(mut r: BorshReader, schema: BorshType) fails { BorshError } {
+    skip_by_schema_inner(mut r, schema, 0u32, true)?
+}
+
+/// Validate a complete Borsh payload against `schema` with default limits and zero heap allocations
+/// (rejects `NaN`, invalid `bool`/`Option`/`Result`/`Enum`, invalid UTF-8, limits, and trailing bytes).
+pub fn validate_dynamic(schema: BorshType, bytes: [u8]) fails { BorshError } {
+    validate_dynamic_with_limits(schema, bytes, BorshLimits.default())?
+}
+
+/// Validate a complete Borsh payload against `schema` with custom `BorshLimits` and zero heap allocations.
+pub fn validate_dynamic_with_limits(schema: BorshType, bytes: [u8], limits: BorshLimits) fails { BorshError } {
+    let r: BorshReader = BorshReader.with_limits(bytes, limits)
+    r.skip_by_schema(schema)?
+    r.finish()?
+}
+
+/// Validate a complete Borsh payload against `schema`, enforcing strictly ascending key order
+/// on `Map` and `Set` (`borsh` `de_strict_order` parity), with zero heap allocations.
+pub fn validate_dynamic_strict(schema: BorshType, bytes: [u8], limits: BorshLimits) fails { BorshError } {
+    let r: BorshReader = BorshReader.with_limits(bytes, limits)
+    r.skip_by_schema_strict(schema)?
+    r.finish()?
+}
+
+// ---------------------------------------------------------------------------
+// 6. Dynamic Decode (`decode_dynamic`)
+// ---------------------------------------------------------------------------
+
+priv fn decode_dynamic_inner(mut r: BorshReader, schema: BorshType, depth: u32, strict_order: bool) -> BorshValue fails { BorshError } {
+    if depth > r.limits.max_depth {
+        fail .DepthLimitExceeded { offset: r.pos, limit: r.limits.max_depth }
+    }
+    match schema {
+        .Unit => .Unit,
+        .Bool => .Bool { value: r.read_bool()? },
+        .U8 => .U8 { value: r.read_u8()? },
+        .I8 => .I8 { value: r.read_i8()? },
+        .U16 => .U16 { value: r.read_u16()? },
+        .I16 => .I16 { value: r.read_i16()? },
+        .U32 => .U32 { value: r.read_u32()? },
+        .I32 => .I32 { value: r.read_i32()? },
+        .U64 => .U64 { value: r.read_u64()? },
+        .I64 => .I64 { value: r.read_i64()? },
+        .U128 => .U128 { value: r.read_u128()? },
+        .I128 => .I128 { value: r.read_i128()? },
+        .F32 => .F32 { value: r.read_f32()? },
+        .F64 => .F64 { value: r.read_f64()? },
+        .String => .String { value: r.read_string()? },
+        .Bytes => .Bytes { value: r.read_bytes_vec()? },
+        .FixedArray { elem, len } => {
+            if len > r.limits.max_seq_len.to_u64() {
+                fail .LengthLimitExceeded {
+                    offset: r.pos,
+                    declared: len,
+                    limit: r.limits.max_seq_len.to_u64(),
+                }
+            }
+            let cap: u64 = if len < 1024u64 { len } else { 1024u64 }
+            let items: Vec<BorshValue> = Vec.with_capacity<BorshValue>(cap)
+            let i: u64 = 0u64
+            while i < len {
+                items.push(decode_dynamic_inner(mut r, elem.view(), depth + 1u32, strict_order)?)
+                i += 1u64
+            }
+            .Array { items: move items }
+        }
+        .Vec { elem } => {
+            if encodes_to_zero_bytes(elem.view()) {
+                fail .InvalidSchema
+            }
+            let count: u64 = r.read_len()?.to_u64()
+            let rem: u64 = r.remaining()
+            if count > rem {
+                fail .UnexpectedEof { offset: r.pos, needed: count, remaining: rem }
+            }
+            let cap: u64 = if count < 1024u64 { count } else { 1024u64 }
+            let items: Vec<BorshValue> = Vec.with_capacity<BorshValue>(cap)
+            let i: u64 = 0u64
+            while i < count {
+                items.push(decode_dynamic_inner(mut r, elem.view(), depth + 1u32, strict_order)?)
+                i += 1u64
+            }
+            .Array { items: move items }
+        }
+        .Option { elem } => {
+            if r.read_option_tag()? {
+                let inner: BorshValue = decode_dynamic_inner(mut r, elem.view(), depth + 1u32, strict_order)?
+                .Option { value: .Some(Box.new(move inner)) }
+            } else {
+                .Option { value: .None }
+            }
+        }
+        .Result { ok, err } => {
+            if r.read_result_tag()? {
+                let v: BorshValue = decode_dynamic_inner(mut r, ok.view(), depth + 1u32, strict_order)?
+                .Result { is_ok: true, value: Box.new(move v) }
+            } else {
+                let v: BorshValue = decode_dynamic_inner(mut r, err.view(), depth + 1u32, strict_order)?
+                .Result { is_ok: false, value: Box.new(move v) }
+            }
+        }
+        .Tuple { elems } => {
+            let items: Vec<BorshValue> = Vec.with_capacity<BorshValue>(elems.len())
+            let i: u64 = 0u64
+            while i < elems.len() {
+                items.push(decode_dynamic_inner(mut r, elems[i], depth + 1u32, strict_order)?)
+                i += 1u64
+            }
+            .Array { items: move items }
+        }
+        .Struct { fields } => {
+            let out: Vec<BorshNamedField> = Vec.with_capacity<BorshNamedField>(fields.len())
+            let i: u64 = 0u64
+            while i < fields.len() {
+                let v: BorshValue = decode_dynamic_inner(mut r, fields[i].ty, depth + 1u32, strict_order)?
+                out.push(BorshNamedField { name: fields[i].name.clone(), value: move v })
+                i += 1u64
+            }
+            .Struct { fields: move out }
+        }
+        .Enum { variants } => {
+            if variants.is_empty() || variants.len() > 256u64 {
+                fail .InvalidSchema
+            }
+            let tag: u8 = r.read_enum_tag_checked(variants.len().to_u16())?
+            let idx: u64 = tag.to_u64()
+            let v: BorshValue = decode_dynamic_inner(mut r, variants[idx].payload, depth + 1u32, strict_order)?
+            .Enum { tag, variant: variants[idx].name.clone(), value: Box.new(move v) }
+        }
+        .Map { key, value } => {
+            if encodes_to_zero_bytes(key.view()) {
+                fail .InvalidSchema
+            }
+            let count: u64 = r.read_len()?.to_u64()
+            let rem: u64 = r.remaining()
+            if count > rem {
+                fail .UnexpectedEof { offset: r.pos, needed: count, remaining: rem }
+            }
+            let cap: u64 = if count < 1024u64 { count } else { 1024u64 }
+            let entries: Vec<BorshEntry> = Vec.with_capacity<BorshEntry>(cap)
+            let i: u64 = 0u64
+            while i < count {
+                let k_off: u64 = r.pos
+                let k: BorshValue = decode_dynamic_inner(mut r, key.view(), depth + 1u32, strict_order)?
+                if strict_order && i > 0u64 {
+                    if compare_borsh_value(entries[i - 1u64].key, k) != .Less {
+                        fail .UnsortedMapKeys { offset: k_off }
+                    }
+                }
+                let v: BorshValue = decode_dynamic_inner(mut r, value.view(), depth + 1u32, strict_order)?
+                entries.push(BorshEntry { key: move k, value: move v })
+                i += 1u64
+            }
+            .Map { entries: move entries }
+        }
+        .Set { elem } => {
+            if encodes_to_zero_bytes(elem.view()) {
+                fail .InvalidSchema
+            }
+            let count: u64 = r.read_len()?.to_u64()
+            let rem: u64 = r.remaining()
+            if count > rem {
+                fail .UnexpectedEof { offset: r.pos, needed: count, remaining: rem }
+            }
+            let cap: u64 = if count < 1024u64 { count } else { 1024u64 }
+            let items: Vec<BorshValue> = Vec.with_capacity<BorshValue>(cap)
+            let i: u64 = 0u64
+            while i < count {
+                let k_off: u64 = r.pos
+                let item: BorshValue = decode_dynamic_inner(mut r, elem.view(), depth + 1u32, strict_order)?
+                if strict_order && i > 0u64 {
+                    if compare_borsh_value(items[i - 1u64], item) != .Less {
+                        fail .UnsortedMapKeys { offset: k_off }
+                    }
+                }
+                items.push(move item)
+                i += 1u64
+            }
+            .Array { items: move items }
+        }
+    }
+}
+
+/// Decode a complete Borsh payload into a dynamic `BorshValue` with default limits.
+pub fn decode_dynamic(schema: BorshType, bytes: [u8]) -> BorshValue fails { BorshError } {
+    decode_dynamic_with_limits(schema, bytes, BorshLimits.default())?
+}
+
+/// Decode a complete Borsh payload into a dynamic `BorshValue` with custom limits.
+pub fn decode_dynamic_with_limits(schema: BorshType, bytes: [u8], limits: BorshLimits) -> BorshValue fails { BorshError } {
+    let r: BorshReader = BorshReader.with_limits(bytes, limits)
+    let val: BorshValue = decode_dynamic_inner(mut r, schema, 0u32, false)?
+    r.finish()?
+    val
+}
+
+/// Decode a complete Borsh payload into a dynamic `BorshValue`, requiring strictly ascending
+/// `Map` and `Set` key order (`borsh` `de_strict_order` parity).
+pub fn decode_dynamic_strict(schema: BorshType, bytes: [u8], limits: BorshLimits) -> BorshValue fails { BorshError } {
+    let r: BorshReader = BorshReader.with_limits(bytes, limits)
+    let val: BorshValue = decode_dynamic_inner(mut r, schema, 0u32, true)?
+    r.finish()?
+    val
+}
+
+// ---------------------------------------------------------------------------
+// 7. Dynamic Encode (`encode_dynamic` & Canonical Key Ordering)
+// ---------------------------------------------------------------------------
+
+priv fn sort_indices_by_entries(entries: [BorshEntry]) -> Vec<u64> {
+    let n: u64 = entries.len()
+    let idxs: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        idxs.push(i)
+        i += 1u64
+    }
+    // Insertion sort over indices (small-N fast & deterministic, no cloning of values).
+    let k: u64 = 1u64
+    while k < n {
+        let cur: u64 = idxs[k]
+        let j: u64 = k
+        while j > 0u64 {
+            let prev: u64 = idxs[j - 1u64]
+            if compare_borsh_value(entries[prev].key, entries[cur].key) == .Greater {
+                idxs[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        idxs[j] = cur
+        k += 1u64
+    }
+    idxs
+}
+
+priv fn sort_indices_by_values(items: [BorshValue]) -> Vec<u64> {
+    let n: u64 = items.len()
+    let idxs: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        idxs.push(i)
+        i += 1u64
+    }
+    let k: u64 = 1u64
+    while k < n {
+        let cur: u64 = idxs[k]
+        let j: u64 = k
+        while j > 0u64 {
+            let prev: u64 = idxs[j - 1u64]
+            if compare_borsh_value(items[prev], items[cur]) == .Greater {
+                idxs[j] = prev
+                j -= 1u64
+            } else {
+                break
+            }
+        }
+        idxs[j] = cur
+        k += 1u64
+    }
+    idxs
+}
+
+priv fn encode_dynamic_inner(schema: BorshType, val: BorshValue, mut w: BorshWriter, depth: u32, canonical_maps: bool) fails { BorshError } {
+    if depth > 256u32 {
+        fail .DepthLimitExceeded { offset: w.len(), limit: 256u32 }
+    }
+    match schema {
+        .Unit => {
+            if !(val is .Unit) { fail .SchemaMismatch { offset: w.len() } }
+        }
+        .Bool => {
+            let .Bool { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_bool(value)
+        }
+        .U8 => {
+            let .U8 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_u8(value)
+        }
+        .I8 => {
+            let .I8 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_i8(value)
+        }
+        .U16 => {
+            let .U16 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_u16(value)
+        }
+        .I16 => {
+            let .I16 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_i16(value)
+        }
+        .U32 => {
+            let .U32 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_u32(value)
+        }
+        .I32 => {
+            let .I32 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_i32(value)
+        }
+        .U64 => {
+            let .U64 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_u64(value)
+        }
+        .I64 => {
+            let .I64 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_i64(value)
+        }
+        .U128 => {
+            let .U128 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_u128(value)
+        }
+        .I128 => {
+            let .I128 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_i128(value)
+        }
+        .F32 => {
+            let .F32 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_f32(value)?
+        }
+        .F64 => {
+            let .F64 { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_f64(value)?
+        }
+        .String => {
+            let .String { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_str(value)?
+        }
+        .Bytes => {
+            let .Bytes { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_bytes(value.view_of())?
+        }
+        .FixedArray { elem, len } => {
+            let .Array { items } = val else { fail .SchemaMismatch { offset: w.len() } }
+            if items.len() != len {
+                fail .SchemaMismatch { offset: w.len() }
+            }
+            let i: u64 = 0u64
+            while i < len {
+                encode_dynamic_inner(elem.view(), items[i], mut w, depth + 1u32, canonical_maps)?
+                i += 1u64
+            }
+        }
+        .Vec { elem } => {
+            if encodes_to_zero_bytes(elem.view()) {
+                fail .InvalidSchema
+            }
+            let .Array { items } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_len(items.len())?
+            let i: u64 = 0u64
+            while i < items.len() {
+                encode_dynamic_inner(elem.view(), items[i], mut w, depth + 1u32, canonical_maps)?
+                i += 1u64
+            }
+        }
+        .Option { elem } => {
+            let .Option { value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            match value {
+                .None => w.write_option_none(),
+                .Some(inner) => {
+                    w.write_option_some()
+                    encode_dynamic_inner(elem.view(), inner.view(), mut w, depth + 1u32, canonical_maps)?
+                }
+            }
+        }
+        .Result { ok, err } => {
+            let .Result { is_ok, value } = val else { fail .SchemaMismatch { offset: w.len() } }
+            if is_ok {
+                w.write_result_ok()
+                encode_dynamic_inner(ok.view(), value.view(), mut w, depth + 1u32, canonical_maps)?
+            } else {
+                w.write_result_err()
+                encode_dynamic_inner(err.view(), value.view(), mut w, depth + 1u32, canonical_maps)?
+            }
+        }
+        .Tuple { elems } => {
+            let .Array { items } = val else { fail .SchemaMismatch { offset: w.len() } }
+            if items.len() != elems.len() {
+                fail .SchemaMismatch { offset: w.len() }
+            }
+            let i: u64 = 0u64
+            while i < elems.len() {
+                encode_dynamic_inner(elems[i], items[i], mut w, depth + 1u32, canonical_maps)?
+                i += 1u64
+            }
+        }
+        .Struct { fields } => {
+            let .Struct { fields: vfields } = val else { fail .SchemaMismatch { offset: w.len() } }
+            if vfields.len() != fields.len() {
+                fail .SchemaMismatch { offset: w.len() }
+            }
+            let i: u64 = 0u64
+            while i < fields.len() {
+                encode_dynamic_inner(fields[i].ty, vfields[i].value, mut w, depth + 1u32, canonical_maps)?
+                i += 1u64
+            }
+        }
+        .Enum { variants } => {
+            if variants.is_empty() || variants.len() > 256u64 {
+                fail .InvalidSchema
+            }
+            let .Enum { tag, value, .. } = val else { fail .SchemaMismatch { offset: w.len() } }
+            if tag.to_u64() >= variants.len() {
+                fail .InvalidVariantTag { offset: w.len(), tag, max_variants: variants.len().to_u16() }
+            }
+            w.write_enum_tag(tag)
+            encode_dynamic_inner(variants[tag.to_u64()].payload, value.view(), mut w, depth + 1u32, canonical_maps)?
+        }
+        .Map { key, value } => {
+            if encodes_to_zero_bytes(key.view()) {
+                fail .InvalidSchema
+            }
+            let .Map { entries } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_len(entries.len())?
+            if canonical_maps {
+                let idxs: Vec<u64> = sort_indices_by_entries(entries.view_of())
+                let i: u64 = 0u64
+                while i < idxs.len() {
+                    let e_idx: u64 = idxs[i]
+                    encode_dynamic_inner(key.view(), entries[e_idx].key, mut w, depth + 1u32, canonical_maps)?
+                    encode_dynamic_inner(value.view(), entries[e_idx].value, mut w, depth + 1u32, canonical_maps)?
+                    i += 1u64
+                }
+            } else {
+                let i: u64 = 0u64
+                while i < entries.len() {
+                    encode_dynamic_inner(key.view(), entries[i].key, mut w, depth + 1u32, canonical_maps)?
+                    encode_dynamic_inner(value.view(), entries[i].value, mut w, depth + 1u32, canonical_maps)?
+                    i += 1u64
+                }
+            }
+        }
+        .Set { elem } => {
+            if encodes_to_zero_bytes(elem.view()) {
+                fail .InvalidSchema
+            }
+            let .Array { items } = val else { fail .SchemaMismatch { offset: w.len() } }
+            w.write_len(items.len())?
+            if canonical_maps {
+                let idxs: Vec<u64> = sort_indices_by_values(items.view_of())
+                let i: u64 = 0u64
+                while i < idxs.len() {
+                    encode_dynamic_inner(elem.view(), items[idxs[i]], mut w, depth + 1u32, canonical_maps)?
+                    i += 1u64
+                }
+            } else {
+                let i: u64 = 0u64
+                while i < items.len() {
+                    encode_dynamic_inner(elem.view(), items[i], mut w, depth + 1u32, canonical_maps)?
+                    i += 1u64
+                }
+            }
+        }
+    }
+}
+
+/// Encode `val` according to `schema` into a freshly allocated `Vec<u8>`, sorting `Map`
+/// and `Set` entries in canonical ascending order (matching `BTreeMap`/`BTreeSet` in `borsh 1.9.0`).
+pub fn encode_dynamic(schema: BorshType, val: BorshValue) -> Vec<u8> fails { BorshError } {
+    let w: BorshWriter = BorshWriter.with_capacity(64u64)
+    encode_dynamic_inner(schema, val, mut w, 0u32, true)?
+    w.into_vec()
+}
+
+/// Encode `val` according to `schema` into an existing `BorshWriter` (with canonical `Map`/`Set` sorting).
+pub fn encode_dynamic_into(schema: BorshType, val: BorshValue, mut w: BorshWriter) fails { BorshError } {
+    encode_dynamic_inner(schema, val, mut w, 0u32, true)?
+}
+
+/// Encode `val` according to `schema` preserving the caller's exact `Map`/`Set` entry order
+/// (useful for testing `de_strict_order` rejection of unsorted maps).
+pub fn encode_dynamic_raw_order(schema: BorshType, val: BorshValue) -> Vec<u8> fails { BorshError } {
+    let w: BorshWriter = BorshWriter.with_capacity(64u64)
+    encode_dynamic_inner(schema, val, mut w, 0u32, false)?
+    w.into_vec()
+}

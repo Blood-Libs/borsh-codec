@@ -1,0 +1,528 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs across `BorshReader`,
+/// `SliceBorshWriter`, `BorshSizeCalc`, `validate_dynamic`, `skip_by_schema`, and
+/// compound stack round-trips, plus `std.Tape` property tests and zero-trap fuzzing (12 tests).
+namespace borsh_codec
+
+// ---------------------------------------------------------------------------
+// 1. `@budget(max_heap_allocs: 0)` Proofs (5 Tests)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_reader_primitives_and_views(wire: [u8]) -> u64 fails { BorshError } {
+    let r: BorshReader = BorshReader.new(wire)
+    let b: bool = r.read_bool()?
+    let v8: u8 = r.read_u8()?
+    let vi8: i8 = r.read_i8()?
+    let v16: u16 = r.read_u16()?
+    let vi16: i16 = r.read_i16()?
+    let v32: u32 = r.read_u32()?
+    let vi32: i32 = r.read_i32()?
+    let v64: u64 = r.read_u64()?
+    let vi64: i64 = r.read_i64()?
+    let v128: U128 = r.read_u128()?
+    let vi128: I128 = r.read_i128()?
+    let vf32: f32 = r.read_f32()?
+    let vf64: f64 = r.read_f64()?
+    let h32: [u8; 32] = r.read_fixed_array_32()?
+    let sv: [u8] = r.read_str_view()?
+    let bv: [u8] = r.read_bytes_view()?
+    let opt: bool = r.read_option_tag()?
+    let res: bool = r.read_result_tag()?
+    let tag: u8 = r.read_enum_tag_checked(5u16)?
+    r.finish()?
+
+    let acc: u64 = (if b { 1u64 } else { 0u64 })
+        + v8.to_u64() + vi8.to_u64() + v16.to_u64() + vi16.to_u64()
+        + v32.to_u64() + vi32.to_u64() + v64 + vi64.to_u64()
+        + v128.lo + v128.hi + vi128.lo + vi128.hi
+        + vf32.to_bits().to_u64() + vf64.to_bits()
+        + h32[0u64].to_u64() + sv.len() + bv.len()
+        + (if opt { 10u64 } else { 0u64 }) + (if res { 20u64 } else { 0u64 }) + tag.to_u64()
+    acc
+}
+
+test "budget_zero_alloc_reader_all_primitives_and_views" {
+    let w: BorshWriter = BorshWriter.with_capacity(256u64)
+    w.write_bool(true)
+    w.write_u8(7u8)
+    w.write_i8(-3i8)
+    w.write_u16(512u16)
+    w.write_i16(-1024i16)
+    w.write_u32(123456u32)
+    w.write_i32(-654321i32)
+    w.write_u64(0x1122_3344_5566_7788u64)
+    w.write_i64(-99999999i64)
+    w.write_u128(U128.from_halves(12u64, 34u64))
+    w.write_i128(I128.from_i64(-56i64))
+    w.write_f32(1.5f32)?
+    w.write_f64(-42.75)?
+    w.write_fixed_bytes([0x33u8; 32])
+    // > 23 bytes to prove read_str_view never allocates on long UTF-8 strings
+    w.write_str("validator-mainnet-epoch-4096-São-Paulo-🚀")?
+    w.write_bytes([0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8])?
+    w.write_option_some()
+    w.write_result_ok()
+    w.write_enum_tag(3u8)
+
+    let wire: Vec<u8> = w.into_vec()
+    assert zero_alloc_reader_primitives_and_views(wire.view_of())? != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_slice_writer_and_size_calc() -> u64 fails { BorshError } {
+    let buf: [u8; 256] = [0u8; 256]
+    let sw: SliceBorshWriter = SliceBorshWriter.new()
+    let calc: BorshSizeCalc = BorshSizeCalc.new()
+
+    sw.write_bool(mut buf, true)?
+    calc.add_bool()
+    sw.write_u16(mut buf, 4096u16)?
+    calc.add_u16()
+    sw.write_u32(mut buf, 0xCAFE_BABEu32)?
+    calc.add_u32()
+    sw.write_u64(mut buf, 999_888_777u64)?
+    calc.add_u64()
+    sw.write_u128(mut buf, U128.from_halves(5u64, 9u64))?
+    calc.add_u128()
+    sw.write_i128(mut buf, I128.from_i64(-100i64))?
+    calc.add_u128()
+    sw.write_f32(mut buf, 0.5f32)?
+    calc.add_f32()
+    sw.write_f64(mut buf, -9876.5)?
+    calc.add_f64()
+    let payload: [u8; 32] = [0x42u8; 32]
+    sw.write_fixed_bytes(mut buf, payload)?
+    calc.add_fixed_bytes(32u64)
+    sw.write_str_bytes(mut buf, "zero-allocation-borsh-wire-string-over-23-bytes")?
+    calc.add_bytes("zero-allocation-borsh-wire-string-over-23-bytes")?
+    sw.write_option_some(mut buf)?
+    calc.add_tag()
+    sw.write_result_err(mut buf)?
+    calc.add_tag()
+    sw.write_enum_tag(mut buf, 2u8)?
+    calc.add_tag()
+
+    if sw.written_len() != calc.size() {
+        fail .BufferTooSmall { needed: calc.size(), available: sw.written_len() }
+    }
+    sw.written_len()
+}
+
+test "budget_zero_alloc_slice_writer_and_size_calc" {
+    assert zero_alloc_slice_writer_and_size_calc()? == 145u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_compound_block_chunk_roundtrip(wire: [u8]) -> bool fails { BorshError } {
+    let out: [u8; 1024] = [0u8; 1024]
+    let r: BorshReader = BorshReader.new(wire)
+    let sw: SliceBorshWriter = SliceBorshWriter.new()
+
+    // Decode & re-encode a complete SignedBlockChunk on the stack with 0 heap allocations
+    sw.write_u64(mut out, r.read_u64()?)?
+    sw.write_fixed_bytes(mut out, r.read_fixed_bytes(32u64)?)?
+    sw.write_i64(mut out, r.read_i64()?)?
+    sw.write_str_bytes(mut out, r.read_str_view()?)?
+    if r.read_option_tag()? {
+        sw.write_option_some(mut out)?
+        sw.write_u128(mut out, r.read_u128()?)?
+    } else {
+        sw.write_option_none(mut out)?
+    }
+    sw.write_f64(mut out, r.read_f64()?)?
+
+    let n_act: u32 = r.read_len()?
+    sw.write_len(mut out, n_act.to_u64())?
+    let ai: u32 = 0u32
+    while ai < n_act {
+        let tag: u8 = r.read_enum_tag_checked(5u16)?
+        sw.write_enum_tag(mut out, tag)?
+        if tag == 0u8 {
+            sw.write_str_bytes(mut out, r.read_str_view()?)?
+            sw.write_u128(mut out, r.read_u128()?)?
+            if r.read_option_tag()? {
+                sw.write_option_some(mut out)?
+                sw.write_str_bytes(mut out, r.read_str_view()?)?
+            } else {
+                sw.write_option_none(mut out)?
+            }
+        } else if tag == 1u8 {
+            sw.write_str_bytes(mut out, r.read_str_view()?)?
+            sw.write_bytes(mut out, r.read_bytes_view()?)?
+            sw.write_u64(mut out, r.read_u64()?)?
+            sw.write_u128(mut out, r.read_u128()?)?
+        } else if tag == 2u8 {
+            sw.write_u128(mut out, r.read_u128()?)?
+            sw.write_fixed_bytes(mut out, r.read_fixed_bytes(32u64)?)?
+        } else if tag == 3u8 {
+            sw.write_str_bytes(mut out, r.read_str_view()?)?
+            sw.write_u64(mut out, r.read_u64()?)?
+        } else {
+            sw.write_str_bytes(mut out, r.read_str_view()?)?
+        }
+        ai += 1u32
+    }
+
+    let n_met: u32 = r.read_len()?
+    sw.write_len(mut out, n_met.to_u64())?
+    let mi: u32 = 0u32
+    while mi < n_met {
+        sw.write_str_bytes(mut out, r.read_str_view()?)?
+        sw.write_i64(mut out, r.read_i64()?)?
+        mi += 1u32
+    }
+    r.finish()?
+
+    sw.written_len() == wire.len() && std.bytes.eq(out[0u64..sw.written_len()], wire)
+}
+
+test "budget_zero_alloc_compound_block_chunk_roundtrip" {
+    let w: BorshWriter = BorshWriter.with_capacity(512u64)
+    w.write_u64(9001u64)
+    w.write_fixed_bytes([0x7Eu8; 32])
+    w.write_i64(1_735_600_000_000i64)
+    w.write_str("mainnet-producer-node-042.near")?
+    w.write_option_some()
+    w.write_u128(U128.from_halves(2u64, 500_000_000u64))
+    w.write_f64(0.015625)?
+    w.write_len(5u64)?
+    w.write_enum_tag(0u8)
+    w.write_str("recipient-account-long-name.near")?
+    w.write_u128(U128.from_halves(1u64, 12345u64))
+    w.write_option_some()
+    w.write_str("memo with UTF-8: São Paulo 🦀")?
+    w.write_enum_tag(1u8)
+    w.write_str("swap_exact_tokens")?
+    w.write_bytes([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8])?
+    w.write_u64(45_000_000_000_000u64)
+    w.write_u128(U128.ONE)
+    w.write_enum_tag(2u8)
+    w.write_u128(U128.from_halves(99u64, 88u64))
+    w.write_fixed_bytes([0xC3u8; 32])
+    w.write_enum_tag(3u8)
+    w.write_str("fresh-subaccount.near")?
+    w.write_u64(10_000_000u64)
+    w.write_enum_tag(4u8)
+    w.write_str("beneficiary.near")?
+    w.write_len(2u64)?
+    w.write_str("cpu_us")?
+    w.write_i64(812i64)
+    w.write_str("net_delta")?
+    w.write_i64(-64i64)
+
+    let wire: Vec<u8> = w.into_vec()
+    assert zero_alloc_compound_block_chunk_roundtrip(wire.view_of())?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_validate_and_skip_dynamic(schema: BorshType, wire: [u8]) -> u64 fails { BorshError } {
+    validate_dynamic(schema, wire)?
+    validate_dynamic_strict(schema, wire, BorshLimits.default())?
+    let r: BorshReader = BorshReader.new(wire)
+    r.skip_by_schema_strict(schema)?
+    r.finish()?
+    r.position()
+}
+
+test "budget_zero_alloc_validate_dynamic_and_skip_by_schema" {
+    let schema: BorshType = .Struct {
+        fields: [
+            BorshField { name: "id", ty: .U64 },
+            BorshField { name: "name", ty: .String },
+            BorshField { name: "ratio", ty: .F64 },
+            BorshField { name: "scores", ty: BorshType.map(.String, .I64) },
+        ],
+    }
+    let w: BorshWriter = BorshWriter.with_capacity(128u64)
+    w.write_u64(777u64)
+    w.write_str("zero-alloc-dynamic-schema-validation-name")?
+    w.write_f64(0.75)?
+    w.write_len(2u64)?
+    w.write_str("alpha")?
+    w.write_i64(10i64)
+    w.write_str("beta")?
+    w.write_i64(20i64)
+
+    let wire: Vec<u8> = w.into_vec()
+    assert zero_alloc_validate_and_skip_dynamic(schema, wire.view_of())? == wire.len()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_error_paths() -> u64 {
+    let count: u64 = 0u64
+    let r_nan: BorshReader = BorshReader.new([0u8, 0u8, 192u8, 127u8])
+    if (try { r_nan.read_f32()? }) is .Err(.NanNotAllowed { .. }) { count += 1u64 }
+
+    let r_bool: BorshReader = BorshReader.new([5u8])
+    if (try { r_bool.read_bool()? }) is .Err(.InvalidBool { .. }) { count += 1u64 }
+
+    let r_utf8: BorshReader = BorshReader.new([1u8, 0u8, 0u8, 0u8, 0xC0u8])
+    if (try { r_utf8.read_str_view()? }) is .Err(.InvalidUtf8 { .. }) { count += 1u64 }
+
+    let r_trail: BorshReader = BorshReader.new([1u8, 2u8])
+    let _ = try { r_trail.read_u8()? }
+    if (try { r_trail.finish()? }) is .Err(.TrailingBytes { .. }) { count += 1u64 }
+
+    let r_dos: BorshReader = BorshReader.new([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8])
+    if (try { r_dos.read_len()? }) is .Err(.LengthLimitExceeded { .. }) { count += 1u64 }
+    count
+}
+
+test "budget_zero_alloc_error_paths" {
+    assert zero_alloc_error_paths() == 5u64
+}
+
+// ---------------------------------------------------------------------------
+// 2. Property Tests (`std.Tape`, 4 Tests)
+// ---------------------------------------------------------------------------
+
+test "property_all_primitives_and_int128_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: [u8; 128] = [0u8; 128]
+    for _ in 0u64..40u64 {
+        let b: bool = t.pick(2u64) == 1u64
+        let v8: u8 = t.pick(256u64).to_u8()
+        let vi8: i8 = t.pick(256u64).to_u8().to_i8()
+        let v16: u16 = t.pick(65536u64).to_u16()
+        let vi16: i16 = t.pick(65536u64).to_u16().to_i16()
+        let v32: u32 = ((t.pick(65536u64) << 16u64) | t.pick(65536u64)).to_u32()
+        let vi32: i32 = ((t.pick(65536u64) << 16u64) | t.pick(65536u64)).to_u32().to_i32()
+        let v64: u64 = (t.pick(65536u64) << 48u64) | (t.pick(65536u64) << 32u64) | (t.pick(65536u64) << 16u64) | t.pick(65536u64)
+        let vi64: i64 = v64.to_i64()
+        let v128: U128 = U128.from_halves(v64 ^ 0x55AA_55AAu64, v64)
+        let vi128: I128 = I128.from_halves(v64, v64 ^ 0xAA55_AA55u64)
+
+        let sw: SliceBorshWriter = SliceBorshWriter.new()
+        sw.write_bool(mut buf, b)?
+        sw.write_u8(mut buf, v8)?
+        sw.write_i8(mut buf, vi8)?
+        sw.write_u16(mut buf, v16)?
+        sw.write_i16(mut buf, vi16)?
+        sw.write_u32(mut buf, v32)?
+        sw.write_i32(mut buf, vi32)?
+        sw.write_u64(mut buf, v64)?
+        sw.write_i64(mut buf, vi64)?
+        sw.write_u128(mut buf, v128)?
+        sw.write_i128(mut buf, vi128)?
+
+        let r: BorshReader = BorshReader.new(buf[0u64..sw.written_len()])
+        assert r.read_bool()? == b
+        assert r.read_u8()? == v8
+        assert r.read_i8()? == vi8
+        assert r.read_u16()? == v16
+        assert r.read_i16()? == vi16
+        assert r.read_u32()? == v32
+        assert r.read_i32()? == vi32
+        assert r.read_u64()? == v64
+        assert r.read_i64()? == vi64
+        assert r.read_u128()? == v128
+        assert r.read_i128()? == vi128
+        r.finish()?
+    }
+}
+
+test "property_slice_writer_matches_growable_writer_and_size_calc" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let buf: [u8; 256] = [0u8; 256]
+    for _ in 0u64..32u64 {
+        let n: u64 = t.pick(64u64)
+        let raw: Vec<u8> = Vec.with_capacity<u8>(n)
+        let i: u64 = 0u64
+        while i < n {
+            raw.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        let f_int: i64 = t.pick(2000u64).to_i64() - 1000i64
+        let f_val: f64 = f_int.to_f64() * 0.125
+
+        let sw: SliceBorshWriter = SliceBorshWriter.new()
+        let gw: BorshWriter = BorshWriter.new()
+        let calc: BorshSizeCalc = BorshSizeCalc.new()
+
+        sw.write_bytes(mut buf, raw.view_of())?
+        gw.write_bytes(raw.view_of())?
+        calc.add_bytes(raw.view_of())?
+
+        sw.write_f64(mut buf, f_val)?
+        gw.write_f64(f_val)?
+        calc.add_f64()
+
+        assert sw.written_len() == gw.len()
+        assert sw.written_len() == calc.size()
+        assert std.bytes.eq(buf[0u64..sw.written_len()], gw.view_of())
+    }
+}
+
+test "property_option_result_enum_and_utf8_strings_roundtrip" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alphabet: [u8; 16] = [
+        0x61u8, 0x62u8, 0x63u8, 0x64u8, 0x65u8, 0x30u8, 0x31u8, 0x32u8,
+        0x2Du8, 0x2Eu8, 0x5Fu8, 0x7Au8, 0x6Eu8, 0x72u8, 0x78u8, 0x79u8,
+    ]
+    for _ in 0u64..32u64 {
+        let slen: u64 = t.pick(48u64)
+        let sb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slen)
+        let k: u64 = 0u64
+        while k < slen {
+            sb.push_byte(alphabet[t.pick(16u64)])
+            k += 1u64
+        }
+        let s: str = sb.to_str()?
+        let has_opt: bool = t.pick(2u64) == 1u64
+        let is_ok: bool = t.pick(2u64) == 1u64
+        let tag: u8 = t.pick(10u64).to_u8()
+
+        let w: BorshWriter = BorshWriter.new()
+        w.write_str(s)?
+        if has_opt {
+            w.write_option_some()
+            w.write_u32(slen.to_u32())
+        } else {
+            w.write_option_none()
+        }
+        if is_ok { w.write_result_ok() } else { w.write_result_err() }
+        w.write_enum_tag(tag)
+
+        let r: BorshReader = BorshReader.new(w.view_of())
+        let got_s: str = r.read_string()?
+        assert got_s == s
+        assert r.read_option_tag()? == has_opt
+        if has_opt {
+            assert r.read_u32()? == slen.to_u32()
+        }
+        assert r.read_result_tag()? == is_ok
+        assert r.read_enum_tag_checked(10u16)? == tag
+        r.finish()?
+    }
+}
+
+test "property_dynamic_schema_map_canonical_order_strict_valid" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let schema: BorshType = BorshType.map(.U32, .U64)
+    for _ in 0u64..24u64 {
+        let count: u64 = t.pick(8u64)
+        let entries: Vec<BorshEntry> = Vec.with_capacity<BorshEntry>(count)
+        let i: u64 = 0u64
+        while i < count {
+            // Distinct keys scrambled by XOR
+            let key_u32: u32 = ((i * 7u64) ^ (t.pick(4u64) << 8u64)).to_u32()
+            entries.push(BorshEntry {
+                key: .U32 { value: key_u32 },
+                value: .U64 { value: t.pick(10000u64) },
+            })
+            i += 1u64
+        }
+        // Only check strict order when keys are distinct
+        let wire: Vec<u8> = encode_dynamic(schema, .Map { entries: move entries })?
+        validate_dynamic(schema, wire.view_of())?
+        let dec: BorshValue = decode_dynamic(schema, wire.view_of())?
+        let .Map { entries: dec_entries } = dec else { assert false; return }
+        let j: u64 = 1u64
+        while j < dec_entries.len() {
+            assert compare_borsh_value(dec_entries[j - 1u64].key, dec_entries[j].key) != .Greater
+            j += 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Trap Fuzz Tests (`std.Tape`, 3 Tests)
+// ---------------------------------------------------------------------------
+
+test "fuzz_zero_traps_arbitrary_bytes_reader_and_bulk_vecs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let lim: BorshLimits = BorshLimits.strict(128u32, 1024u32, 16u32)
+    for _ in 0u64..48u64 {
+        let len: u64 = t.pick(128u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        let sl: [u8] = buf.view_of()
+
+        let r1: BorshReader = BorshReader.with_limits(sl, lim)
+        let _ = try { r1.read_bool()? }
+        let _ = try { r1.read_u16()? }
+        let _ = try { r1.read_f32()? }
+        let _ = try { r1.read_f64()? }
+        let _ = try { r1.read_u128()? }
+        let _ = try { r1.read_i128()? }
+        let _ = try { r1.read_str_view()? }
+        let _ = try { r1.read_bytes_view()? }
+        let _ = try { r1.finish()? }
+
+        let r2: BorshReader = BorshReader.with_limits(sl, lim)
+        let _ = try { r2.read_u32_vec()? }
+        let r3: BorshReader = BorshReader.with_limits(sl, lim)
+        let _ = try { r3.read_u64_vec()? }
+        let r4: BorshReader = BorshReader.with_limits(sl, lim)
+        let _ = try { r4.read_f64_vec()? }
+        let r5: BorshReader = BorshReader.with_limits(sl, lim)
+        let _ = try { r5.read_string()? }
+    }
+}
+
+test "fuzz_zero_traps_arbitrary_bytes_dynamic_validator_and_decoder" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let lim: BorshLimits = BorshLimits.strict(64u32, 512u32, 16u32)
+    let schema: BorshType = .Struct {
+        fields: [
+            BorshField { name: "flag", ty: .Bool },
+            BorshField { name: "label", ty: .String },
+            BorshField { name: "val", ty: BorshType.option(.F64) },
+            BorshField { name: "res", ty: BorshType.result(.U32, .String) },
+            BorshField { name: "pairs", ty: BorshType.map(.U16, .I64) },
+        ],
+    }
+    for _ in 0u64..48u64 {
+        let len: u64 = t.pick(96u64)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(len)
+        let i: u64 = 0u64
+        while i < len {
+            buf.push(t.pick(256u64).to_u8())
+            i += 1u64
+        }
+        let sl: [u8] = buf.view_of()
+        let _ = try { validate_dynamic_with_limits(schema, sl, lim)? }
+        let _ = try { validate_dynamic_strict(schema, sl, lim)? }
+        let _ = try { decode_dynamic_with_limits(schema, sl, lim)? }
+    }
+}
+
+test "fuzz_zero_traps_mutated_and_truncated_valid_block_chunk" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let w: BorshWriter = BorshWriter.with_capacity(256u64)
+    w.write_u64(100u64)
+    w.write_fixed_bytes([0x12u8; 32])
+    w.write_i64(1_700_000_000i64)
+    w.write_str("node-0.near")?
+    w.write_option_some()
+    w.write_u128(U128.from_u64(5000u64))
+    w.write_f64(0.25)?
+    w.write_len(1u64)?
+    w.write_enum_tag(0u8)
+    w.write_str("alice.near")?
+    w.write_u128(U128.from_u64(99u64))
+    w.write_option_none()
+    w.write_len(1u64)?
+    w.write_str("m")?
+    w.write_i64(7i64)
+    let base: Vec<u8> = w.into_vec()
+
+    for _ in 0u64..48u64 {
+        let mut_copy: Vec<u8> = base.clone()
+        let flips: u64 = 1u64 + t.pick(6u64)
+        let f: u64 = 0u64
+        while f < flips {
+            let p: u64 = t.pick(mut_copy.len())
+            mut_copy[p] = t.pick(256u64).to_u8()
+            f += 1u64
+        }
+        let cut: u64 = t.pick(mut_copy.len() + 1u64)
+        let sl: [u8] = mut_copy.view_of()[0u64..cut]
+        let _ = try { zero_alloc_compound_block_chunk_roundtrip(sl)? }
+    }
+}

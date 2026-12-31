@@ -1,0 +1,335 @@
+/// Tests for dynamic Borsh 1.0 schema descriptions (`BorshType`), dynamic AST
+/// (`BorshValue`), zero-alloc validation & skipping (`validate_dynamic`,
+/// `validate_dynamic_strict`, `skip_by_schema`), and canonical map/set encoding (15 tests).
+namespace borsh_codec
+
+priv fn build_block_chunk_schema() -> BorshType {
+    let transfer_fields: Vec<BorshField> = [
+        BorshField { name: "to", ty: .String },
+        BorshField { name: "amount", ty: .U128 },
+        BorshField { name: "memo", ty: BorshType.option(.String) },
+    ]
+    let call_fields: Vec<BorshField> = [
+        BorshField { name: "method", ty: .String },
+        BorshField { name: "args", ty: .Bytes },
+        BorshField { name: "gas", ty: .U64 },
+        BorshField { name: "deposit", ty: .U128 },
+    ]
+    let stake_fields: Vec<BorshField> = [
+        BorshField { name: "amount", ty: .U128 },
+        BorshField { name: "pubkey", ty: BorshType.fixed_array(.U8, 32u64) },
+    ]
+    let create_fields: Vec<BorshField> = [
+        BorshField { name: "name", ty: .String },
+        BorshField { name: "init_balance", ty: .U64 },
+    ]
+    let delete_fields: Vec<BorshField> = [
+        BorshField { name: "beneficiary", ty: .String },
+    ]
+    let action_variants: Vec<BorshVariant> = [
+        BorshVariant { name: "Transfer", payload: .Struct { fields: move transfer_fields } },
+        BorshVariant { name: "FunctionCall", payload: .Struct { fields: move call_fields } },
+        BorshVariant { name: "Stake", payload: .Struct { fields: move stake_fields } },
+        BorshVariant { name: "CreateAccount", payload: .Struct { fields: move create_fields } },
+        BorshVariant { name: "DeleteAccount", payload: .Struct { fields: move delete_fields } },
+    ]
+    let metric_tuple: Vec<BorshType> = [.String, .I64]
+    let chunk_fields: Vec<BorshField> = [
+        BorshField { name: "height", ty: .U64 },
+        BorshField { name: "block_hash", ty: BorshType.fixed_array(.U8, 32u64) },
+        BorshField { name: "timestamp", ty: .I64 },
+        BorshField { name: "producer_id", ty: .String },
+        BorshField { name: "gas_price", ty: BorshType.option(.U128) },
+        BorshField { name: "fee_ratio", ty: .F64 },
+        BorshField { name: "actions", ty: BorshType.vec(.Enum { variants: move action_variants }) },
+        BorshField { name: "metrics", ty: BorshType.vec(.Tuple { elems: move metric_tuple }) },
+    ]
+    .Struct { fields: move chunk_fields }
+}
+
+test "dynamic_schema_all_primitives_roundtrip" {
+    let fields: Vec<BorshField> = [
+        BorshField { name: "unit", ty: .Unit },
+        BorshField { name: "b", ty: .Bool },
+        BorshField { name: "u8", ty: .U8 },
+        BorshField { name: "i8", ty: .I8 },
+        BorshField { name: "u16", ty: .U16 },
+        BorshField { name: "i16", ty: .I16 },
+        BorshField { name: "u32", ty: .U32 },
+        BorshField { name: "i32", ty: .I32 },
+        BorshField { name: "u64", ty: .U64 },
+        BorshField { name: "i64", ty: .I64 },
+        BorshField { name: "u128", ty: .U128 },
+        BorshField { name: "i128", ty: .I128 },
+        BorshField { name: "f32", ty: .F32 },
+        BorshField { name: "f64", ty: .F64 },
+        BorshField { name: "s", ty: .String },
+        BorshField { name: "raw", ty: .Bytes },
+    ]
+    let schema: BorshType = .Struct { fields: move fields }
+    let vfields: Vec<BorshNamedField> = [
+        BorshNamedField { name: "unit", value: .Unit },
+        BorshNamedField { name: "b", value: .Bool { value: true } },
+        BorshNamedField { name: "u8", value: .U8 { value: 250u8 } },
+        BorshNamedField { name: "i8", value: .I8 { value: -100i8 } },
+        BorshNamedField { name: "u16", value: .U16 { value: 60000u16 } },
+        BorshNamedField { name: "i16", value: .I16 { value: -20000i16 } },
+        BorshNamedField { name: "u32", value: .U32 { value: 3_000_000_000u32 } },
+        BorshNamedField { name: "i32", value: .I32 { value: -1_500_000_000i32 } },
+        BorshNamedField { name: "u64", value: .U64 { value: 0xDEAD_BEEF_CAFE_BABEu64 } },
+        BorshNamedField { name: "i64", value: .I64 { value: -9_000_000_000_000i64 } },
+        BorshNamedField { name: "u128", value: .U128 { value: U128.from_halves(11u64, 22u64) } },
+        BorshNamedField { name: "i128", value: .I128 { value: I128.from_i64(-33i64) } },
+        BorshNamedField { name: "f32", value: .F32 { value: 3.5f32 } },
+        BorshNamedField { name: "f64", value: .F64 { value: -0.0 } },
+        BorshNamedField { name: "s", value: .String { value: "olá borsh" } },
+        BorshNamedField { name: "raw", value: .Bytes { value: [1u8, 2u8, 3u8, 4u8] } },
+    ]
+    let val: BorshValue = .Struct { fields: move vfields }
+
+    let encoded: Vec<u8> = encode_dynamic(schema, val)?
+    validate_dynamic(schema, encoded.view_of())?
+    let decoded: BorshValue = decode_dynamic(schema, encoded.view_of())?
+    assert borsh_value_eq(val, decoded)
+}
+
+test "dynamic_schema_option_and_result_discriminants_exact" {
+    let opt_schema: BorshType = BorshType.option(.U32)
+    let none_bytes: Vec<u8> = encode_dynamic(opt_schema, .Option { value: .None })?
+    assert std.bytes.eq(none_bytes.view_of(), [0u8])
+    assert borsh_value_eq(decode_dynamic(opt_schema, none_bytes.view_of())?, .Option { value: .None })
+
+    let some_val: BorshValue = .Option { value: .Some(Box.new(.U32 { value: 0x0102_0304u32 })) }
+    let some_bytes: Vec<u8> = encode_dynamic(opt_schema, some_val)?
+    assert std.bytes.eq(some_bytes.view_of(), [1u8, 4u8, 3u8, 2u8, 1u8])
+    assert borsh_value_eq(decode_dynamic(opt_schema, some_bytes.view_of())?, some_val)
+
+    // Result<u64, String>: 0=Err, 1=Ok
+    let res_schema: BorshType = BorshType.result(.U64, .String)
+    let err_val: BorshValue = .Result { is_ok: false, value: Box.new(.String { value: "err" }) }
+    let err_bytes: Vec<u8> = encode_dynamic(res_schema, err_val)?
+    assert err_bytes[0u64] == 0u8
+    assert borsh_value_eq(decode_dynamic(res_schema, err_bytes.view_of())?, err_val)
+
+    let ok_val: BorshValue = .Result { is_ok: true, value: Box.new(.U64 { value: 99u64 }) }
+    let ok_bytes: Vec<u8> = encode_dynamic(res_schema, ok_val)?
+    assert ok_bytes[0u64] == 1u8
+    assert borsh_value_eq(decode_dynamic(res_schema, ok_bytes.view_of())?, ok_val)
+}
+
+test "dynamic_schema_map_canonical_sorting_and_strict_order_validation" {
+    let map_schema: BorshType = BorshType.map(.String, .U64)
+    let unsorted_entries: Vec<BorshEntry> = [
+        BorshEntry { key: .String { value: "zeta" }, value: .U64 { value: 3u64 } },
+        BorshEntry { key: .String { value: "alpha" }, value: .U64 { value: 1u64 } },
+        BorshEntry { key: .String { value: "mu" }, value: .U64 { value: 2u64 } },
+    ]
+    let val: BorshValue = .Map { entries: move unsorted_entries }
+
+    // Canonical encode sorts entries ascending ("alpha", "mu", "zeta")
+    let canon: Vec<u8> = encode_dynamic(map_schema, val)?
+    validate_dynamic_strict(map_schema, canon.view_of(), BorshLimits.default())?
+    let dec: BorshValue = decode_dynamic_strict(map_schema, canon.view_of(), BorshLimits.default())?
+    let .Map { entries: dec_entries } = dec else { assert false; return }
+    assert dec_entries.len() == 3u64
+    assert dec_entries[0u64].key is .String { value: "alpha" }
+    assert dec_entries[1u64].key is .String { value: "mu" }
+    assert dec_entries[2u64].key is .String { value: "zeta" }
+
+    // Raw unsorted wire passes non-strict validation but fails strict validation & strict decode
+    let raw_unsorted: Vec<u8> = encode_dynamic_raw_order(map_schema, val)?
+    validate_dynamic(map_schema, raw_unsorted.view_of())?
+    assert (try { validate_dynamic_strict(map_schema, raw_unsorted.view_of(), BorshLimits.default())? }) is .Err(.UnsortedMapKeys { .. })
+    assert (try { decode_dynamic_strict(map_schema, raw_unsorted.view_of(), BorshLimits.default())? }) is .Err(.UnsortedMapKeys { .. })
+}
+
+test "dynamic_schema_set_canonical_sorting_and_duplicate_key_rejection" {
+    let set_schema: BorshType = BorshType.set(.U32)
+    let unsorted: BorshValue = .Array { items: [.U32 { value: 50u32 }, .U32 { value: 10u32 }, .U32 { value: 30u32 }] }
+    let canon: Vec<u8> = encode_dynamic(set_schema, unsorted)?
+    validate_dynamic_strict(set_schema, canon.view_of(), BorshLimits.default())?
+    let dec: BorshValue = decode_dynamic_strict(set_schema, canon.view_of(), BorshLimits.default())?
+    let .Array { items } = dec else { assert false; return }
+    assert items[0u64] is .U32 { value: 10u32 }
+    assert items[1u64] is .U32 { value: 30u32 }
+    assert items[2u64] is .U32 { value: 50u32 }
+
+    // Duplicate keys in Set fail strict ascending order
+    let dup: BorshValue = .Array { items: [.U32 { value: 10u32 }, .U32 { value: 10u32 }] }
+    let dup_wire: Vec<u8> = encode_dynamic_raw_order(set_schema, dup)?
+    assert (try { validate_dynamic_strict(set_schema, dup_wire.view_of(), BorshLimits.default())? }) is .Err(.UnsortedMapKeys { .. })
+}
+
+test "dynamic_schema_signed_block_chunk_matches_manual_writer_byte_for_byte" {
+    let schema: BorshType = build_block_chunk_schema()
+    let w: BorshWriter = BorshWriter.with_capacity(256u64)
+    w.write_u64(42u64)
+    w.write_fixed_bytes([0xABu8; 32])
+    w.write_i64(1_700_000_000i64)
+    w.write_str("validator-01.near")?
+    w.write_option_some()
+    w.write_u128(U128.from_halves(0u64, 100_000_000u64))
+    w.write_f64(0.05)?
+    w.write_len(2u64)?
+    w.write_enum_tag(0u8)
+    w.write_str("bob.near")?
+    w.write_u128(U128.from_u64(500u64))
+    w.write_option_none()
+    w.write_enum_tag(4u8)
+    w.write_str("old.near")?
+    w.write_len(1u64)?
+    w.write_str("tps")?
+    w.write_i64(1250i64)
+
+    let wire: [u8] = w.view_of()
+    validate_dynamic(schema, wire)?
+    let decoded: BorshValue = decode_dynamic(schema, wire)?
+    let reencoded: Vec<u8> = encode_dynamic(schema, decoded)?
+    assert std.bytes.eq(reencoded.view_of(), wire)
+}
+
+test "dynamic_schema_skip_by_schema_advances_cursor_between_records" {
+    let schema: BorshType = .Tuple { elems: [.U32, .String, BorshType.option(.F64)] }
+    let w: BorshWriter = BorshWriter.new()
+    w.write_u32(1u32)
+    w.write_str("first")?
+    w.write_option_some()
+    w.write_f64(1.25)?
+    w.write_u32(2u32)
+    w.write_str("second")?
+    w.write_option_none()
+
+    let r: BorshReader = BorshReader.new(w.view_of())
+    r.skip_by_schema(schema)?
+    assert r.read_u32()? == 2u32
+    assert r.read_string()? == "second"
+    assert !r.read_option_tag()?
+    r.finish()?
+}
+
+test "dynamic_schema_rejects_nan_bad_bool_bad_utf8_and_trailing_bytes" {
+    // NaN inside F64
+    let nan_bytes: [u8; 8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xF8u8, 0x7Fu8]
+    assert (try { validate_dynamic(.F64, nan_bytes)? }) == .Err(.NanNotAllowed { offset: 0u64 })
+
+    // Invalid bool
+    assert (try { validate_dynamic(.Bool, [2u8])? }) == .Err(.InvalidBool { offset: 0u64, value: 2u8 })
+
+    // Invalid UTF-8
+    assert (try { validate_dynamic(.String, [1u8, 0u8, 0u8, 0u8, 0xFFu8])? }) == .Err(.InvalidUtf8 { offset: 4u64, len: 1u64 })
+
+    // Trailing byte
+    assert (try { validate_dynamic(.U16, [1u8, 2u8, 3u8])? }) == .Err(.TrailingBytes { remaining: 1u64 })
+}
+
+test "dynamic_schema_rejects_invalid_enum_variant_and_empty_enum_schema" {
+    let empty_enum: BorshType = .Enum { variants: [] }
+    assert (try { validate_dynamic(empty_enum, [0u8])? }) == .Err(.InvalidSchema)
+
+    let two_enum: BorshType = .Enum {
+        variants: [
+            BorshVariant { name: "A", payload: .Unit },
+            BorshVariant { name: "B", payload: .U8 },
+        ],
+    }
+    validate_dynamic(two_enum, [0u8])?
+    validate_dynamic(two_enum, [1u8, 42u8])?
+    assert (try { validate_dynamic(two_enum, [2u8])? }) == .Err(.InvalidVariantTag { offset: 0u64, tag: 2u8, max_variants: 2u16 })
+}
+
+test "dynamic_schema_rejects_zst_collections_matching_borsh_1_9" {
+    // Borsh 1.9.0 forbids Vec<()>, Map<(), V>, Set<()> because length prefix alone could DoS
+    let vec_unit: BorshType = BorshType.vec(.Unit)
+    assert (try { validate_dynamic(vec_unit, [0u8, 0u8, 0u8, 0u8])? }) == .Err(.InvalidSchema)
+    assert (try { decode_dynamic(vec_unit, [0u8, 0u8, 0u8, 0u8])? }) == .Err(.InvalidSchema)
+
+    let map_unit: BorshType = BorshType.map(.Unit, .U32)
+    assert (try { validate_dynamic(map_unit, [0u8, 0u8, 0u8, 0u8])? }) == .Err(.InvalidSchema)
+
+    let set_unit: BorshType = BorshType.set(.Unit)
+    assert (try { validate_dynamic(set_unit, [0u8, 0u8, 0u8, 0u8])? }) == .Err(.InvalidSchema)
+}
+
+test "dynamic_schema_enforces_max_depth_limit" {
+    // Nested Option<Option<Option<Option<u8>>>> = depth 4
+    let deep: BorshType = BorshType.option(BorshType.option(BorshType.option(BorshType.option(.U8))))
+    let wire: [u8; 5] = [1u8, 1u8, 1u8, 1u8, 7u8]
+
+    validate_dynamic_with_limits(deep, wire, BorshLimits.strict(16u32, 64u32, 4u32))?
+    assert (try {
+        validate_dynamic_with_limits(deep, wire, BorshLimits.strict(16u32, 64u32, 3u32))?
+    }) == .Err(.DepthLimitExceeded { offset: 4u64, limit: 3u32 })
+
+    assert (try {
+        decode_dynamic_with_limits(deep, wire, BorshLimits.strict(16u32, 64u32, 2u32))?
+    }) == .Err(.DepthLimitExceeded { offset: 3u64, limit: 2u32 })
+}
+
+test "dynamic_schema_mismatch_on_encode" {
+    assert (try { encode_dynamic(.U32, .U64 { value: 1u64 })? }) == .Err(.SchemaMismatch { offset: 0u64 })
+    let fixed3: BorshType = BorshType.fixed_array(.U8, 3u64)
+    assert (try {
+        encode_dynamic(fixed3, .Array { items: [.U8 { value: 1u8 }, .U8 { value: 2u8 }] })?
+    }) == .Err(.SchemaMismatch { offset: 0u64 })
+
+    let s: BorshType = .Struct { fields: [BorshField { name: "x", ty: .U8 }] }
+    assert (try { encode_dynamic(s, .Struct { fields: [] })? }) == .Err(.SchemaMismatch { offset: 0u64 })
+}
+
+test "dynamic_schema_fixed_wire_size_calculation" {
+    assert BorshType.fixed_wire_size(.Unit) == .Some(0u64)
+    assert BorshType.fixed_wire_size(.Bool) == .Some(1u64)
+    assert BorshType.fixed_wire_size(.U128) == .Some(16u64)
+    assert BorshType.fixed_wire_size(BorshType.fixed_array(.U8, 32u64)) == .Some(32u64)
+    assert BorshType.fixed_wire_size(.Tuple { elems: [.U64, .F32, .Bool] }) == .Some(13u64)
+    assert BorshType.fixed_wire_size(.String).is_none()
+    assert BorshType.fixed_wire_size(BorshType.vec(.U8)).is_none()
+    assert BorshType.fixed_wire_size(BorshType.option(.U8)).is_none()
+}
+
+test "dynamic_schema_fixed_array_and_tuple_roundtrip" {
+    let schema: BorshType = .Tuple {
+        elems: [
+            BorshType.fixed_array(.U16, 3u64),
+            BorshType.vec(.I32),
+        ],
+    }
+    let val: BorshValue = .Array {
+        items: [
+            .Array { items: [.U16 { value: 10u16 }, .U16 { value: 20u16 }, .U16 { value: 30u16 }] },
+            .Array { items: [.I32 { value: -5i32 }, .I32 { value: 99i32 }] },
+        ],
+    }
+    let wire: Vec<u8> = encode_dynamic(schema, val)?
+    assert wire.len() == 6u64 + 4u64 + 8u64
+    let dec: BorshValue = decode_dynamic(schema, wire.view_of())?
+    assert borsh_value_eq(val, dec)
+}
+
+test "dynamic_schema_encode_dynamic_into_existing_writer" {
+    let w: BorshWriter = BorshWriter.with_capacity(32u64)
+    encode_dynamic_into(.U32, .U32 { value: 0x1122_3344u32 }, mut w)?
+    encode_dynamic_into(.String, .String { value: "hi" }, mut w)?
+    let r: BorshReader = BorshReader.new(w.view_of())
+    assert r.read_u32()? == 0x1122_3344u32
+    assert r.read_string()? == "hi"
+    r.finish()?
+}
+
+test "dynamic_schema_strict_order_with_u128_and_signed_keys" {
+    let map_i64: BorshType = BorshType.map(.I64, .Bool)
+    let val: BorshValue = .Map {
+        entries: [
+            BorshEntry { key: .I64 { value: 100i64 }, value: .Bool { value: true } },
+            BorshEntry { key: .I64 { value: -50i64 }, value: .Bool { value: false } },
+            BorshEntry { key: .I64 { value: 0i64 }, value: .Bool { value: true } },
+        ],
+    }
+    let canon: Vec<u8> = encode_dynamic(map_i64, val)?
+    validate_dynamic_strict(map_i64, canon.view_of(), BorshLimits.default())?
+    let dec: BorshValue = decode_dynamic_strict(map_i64, canon.view_of(), BorshLimits.default())?
+    let .Map { entries } = dec else { assert false; return }
+    assert entries[0u64].key is .I64 { value: -50i64 }
+    assert entries[1u64].key is .I64 { value: 0i64 }
+    assert entries[2u64].key is .I64 { value: 100i64 }
+}

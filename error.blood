@@ -1,0 +1,98 @@
+/// Borsh 1.0 specification constants, anti-DoS decoding limits (`BorshLimits`),
+/// and typed error taxonomy (`BorshError`).
+namespace borsh_codec
+
+/// Maximum representable Borsh dynamic sequence/string/bytes length (`u32::MAX`).
+pub const BORSH_MAX_U32_LEN: u64 = 0xFFFF_FFFFu64
+
+/// Borsh `Option::None` discriminant tag (`0u8`).
+pub const BORSH_OPTION_NONE: u8 = 0u8
+
+/// Borsh `Option::Some` discriminant tag (`1u8`).
+pub const BORSH_OPTION_SOME: u8 = 1u8
+
+/// Borsh `Result::Err` discriminant tag (`0u8` — per Borsh 1.0 and `borsh 1.9.0`).
+pub const BORSH_RESULT_ERR: u8 = 0u8
+
+/// Borsh `Result::Ok` discriminant tag (`1u8` — per Borsh 1.0 and `borsh 1.9.0`).
+pub const BORSH_RESULT_OK: u8 = 1u8
+
+/// Default anti-DoS maximum element count for dynamic sequences (`16,777,216`).
+pub const BORSH_DEFAULT_MAX_SEQ_LEN: u32 = 16_777_216u32
+
+/// Default anti-DoS maximum byte length for strings/bytes blobs (`64 MiB`).
+pub const BORSH_DEFAULT_MAX_BYTES_LEN: u32 = 67_108_864u32
+
+/// Default maximum nesting depth for schema-driven validation/decoding (`64`).
+pub const BORSH_DEFAULT_MAX_DEPTH: u32 = 64u32
+
+/// Anti-DoS bounds enforced by `BorshReader` and dynamic schema routines.
+@derive(Copy, Eq, Show)
+pub struct BorshLimits {
+    pub max_seq_len: u32 = BORSH_DEFAULT_MAX_SEQ_LEN
+    pub max_bytes_len: u32 = BORSH_DEFAULT_MAX_BYTES_LEN
+    pub max_depth: u32 = BORSH_DEFAULT_MAX_DEPTH
+}
+
+/// Default balanced anti-DoS limits (`16M` elements, `64 MiB` byte blobs, depth `64`).
+@inline(always)
+pub fn BorshLimits.default() -> BorshLimits {
+    BorshLimits {
+        max_seq_len: BORSH_DEFAULT_MAX_SEQ_LEN,
+        max_bytes_len: BORSH_DEFAULT_MAX_BYTES_LEN,
+        max_depth: BORSH_DEFAULT_MAX_DEPTH,
+    }
+}
+
+/// Construct custom strict bounds for untrusted network/RPC payloads.
+@inline(always)
+pub fn BorshLimits.strict(max_seq_len: u32, max_bytes_len: u32, max_depth: u32) -> BorshLimits {
+    BorshLimits { max_seq_len, max_bytes_len, max_depth }
+}
+
+/// Permissive limits up to the Borsh 1.0 wire maximum (`u32::MAX`) and depth `256`.
+@inline(always)
+pub fn BorshLimits.unlimited() -> BorshLimits {
+    BorshLimits {
+        max_seq_len: std.u32.MAX,
+        max_bytes_len: std.u32.MAX,
+        max_depth: 256u32,
+    }
+}
+
+/// Error taxonomy for Borsh 1.0 decoding, encoding, and dynamic schema validation.
+@derive(Copy, Eq, Show)
+pub enum BorshError {
+    /// Input ended before the required number of bytes could be read.
+    UnexpectedEof { pub offset: u64, pub needed: u64, pub remaining: u64 }
+    /// Unconsumed trailing bytes remained after decoding a complete value (`finish()`).
+    TrailingBytes { pub remaining: u64 }
+    /// Invalid `bool` byte (must be strictly `0` or `1`).
+    InvalidBool { pub offset: u64, pub value: u8 }
+    /// Invalid `Option` tag (must be strictly `0=None` or `1=Some`).
+    InvalidOptionTag { pub offset: u64, pub value: u8 }
+    /// Invalid `Result` tag (must be strictly `0=Err` or `1=Ok`).
+    InvalidResultTag { pub offset: u64, pub value: u8 }
+    /// Enum discriminant tag exceeded the number of known variants.
+    InvalidVariantTag { pub offset: u64, pub tag: u8, pub max_variants: u16 }
+    /// IEEE-754 `NaN` is prohibited by the Borsh specification for portability.
+    NanNotAllowed { pub offset: u64 }
+    /// String payload contained ill-formed UTF-8 bytes.
+    InvalidUtf8 { pub offset: u64, pub len: u64 }
+    /// Zero value encountered while reading a `NonZero*` integer.
+    InvalidZeroValue { pub offset: u64 }
+    /// Declared `u32` sequence or byte length exceeded `BorshLimits`.
+    LengthLimitExceeded { pub offset: u64, pub declared: u64, pub limit: u64 }
+    /// Nesting depth exceeded `BorshLimits.max_depth`.
+    DepthLimitExceeded { pub offset: u64, pub limit: u32 }
+    /// Attempted to encode a sequence, string, or byte slice longer than `u32::MAX`.
+    LengthOverflow { pub len: u64 }
+    /// Caller-supplied output slice lacked capacity for `SliceBorshWriter`.
+    BufferTooSmall { pub needed: u64, pub available: u64 }
+    /// Map or Set keys were not in strictly ascending canonical order (`de_strict_order`).
+    UnsortedMapKeys { pub offset: u64 }
+    /// Dynamic `BorshValue` did not match the target `BorshType` schema.
+    SchemaMismatch { pub offset: u64 }
+    /// Dynamic `BorshType` schema definition is invalid (e.g., empty or >256-variant enum).
+    InvalidSchema
+}

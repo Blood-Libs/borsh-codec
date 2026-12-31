@@ -1,0 +1,27 @@
+/// Pure Blood Borsh 1.0 (Binary Object Representation Serializer for Hashing) codec
+/// with byte-for-byte parity against `near/borsh-rs` (`borsh 1.9.0`):
+/// - `U128` / `I128` (`int128.blood`, `@derive(Copy, Eq, Hash, Default)` + `Ord`, `Show`):
+///   128-bit little-endian integer primitives with zero-alloc byte conversion.
+/// - `BorshReader` (`reader.blood`, `@derive(Copy)` zero-alloc over `[u8]`):
+///   strict `bool` (`0`/`1`), `u8..u128`, `i8..i128` (little-endian), `f32`/`f64` (rejecting
+///   `NaN` per Borsh 1.0 spec), `NonZero*` readers, zero-copy `read_fixed_bytes`,
+///   `read_bytes_view`, SIMD UTF-8 `read_str_view`, owned `read_string` / `read_bytes_vec`,
+///   strict `Option` (`0=None, 1=Some`), `Result` (`0=Err, 1=Ok`), `Enum` tags, anti-DoS
+///   `BorshLimits` length/depth bounds, `finish()` trailing-byte rejection, and bulk
+///   primitive vector readers (`read_u16_vec`, `read_u32_vec`, `read_i32_vec`,
+///   `read_u64_vec`, `read_i64_vec`, `read_f32_vec`, `read_f64_vec`).
+/// - `SliceBorshWriter` (zero-alloc over `mut [u8]`), `BorshWriter` (growable `std.bytes.Bytes`),
+///   and `BorshSizeCalc` (`writer.blood`):
+///   canonical little-endian writers rejecting `NaN` floats and `> u32::MAX` lengths.
+/// - Dynamic Schema & Value Codec (`schema.blood`):
+///   `BorshType`, `BorshValue`, zero-alloc `skip_by_schema` / `validate_dynamic` /
+///   `validate_dynamic_strict`, plus `decode_dynamic` and `encode_dynamic` (with canonical
+///   ascending key ordering for `Map` and `Set`).
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "borsh_codec"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
