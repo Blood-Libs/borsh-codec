@@ -1,0 +1,26 @@
+# borsh-codec (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-dep Borsh 1.0 canonical binary serialization codec: zero-alloc BorshReader/SliceBorshWriter, U128/I128, strict NaN/bool/ZST/order checks, dynamic BorshType schema & 100% borsh 1.9.0 parity
+
+- Version: v0.1.0
+- Package name: borsh_codec
+- Install: `blood pkg add github:Blood-Libs/borsh-codec@v0.1.0 --name borsh_codec`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Data & Serialization
+- Repository: https://github.com/Blood-Libs/borsh-codec
+- Docs: https://blood-libs.github.io/borsh-codec/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.335 ms vs Rust 0.520 ms (1.55x Rust/Blood)
+- WASM32: Blood 0.354 ms vs Rust 0.773 ms
+- Native ELF: Blood 154.3 KiB vs Rust 321.0 KiB (-52%)
+- Peak RSS: Blood 1860 KiB vs Rust 2224 KiB (-16%)
+
+## Modules (5 source files, 4251 LOC, 11 pub fn)
+- `error.blood` (98 LOC, 0 pub fn, 10 pub types)
+- `int128.blood` (216 LOC, 0 pub fn, 11 pub types)
+- `reader.blood` (540 LOC, 0 pub fn, 1 pub types)
+- `schema.blood` (1155 LOC, 11 pub fn, 6 pub types)
+- `writer.blood` (632 LOC, 0 pub fn, 3 pub types)
